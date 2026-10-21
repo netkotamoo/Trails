@@ -1,0 +1,10 @@
+# CMake / MSVC build tree (includes the FetchContent copies of GLFW and glm)
+build/
+
+# IDE and editor leftovers
+.vs/
+.vscode/
+*.user
+
+*.log
+.DS_Store

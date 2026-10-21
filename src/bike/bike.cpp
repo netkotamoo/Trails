@@ -1,0 +1,548 @@
+#include "bike/bike.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+#include <glm/gtc/quaternion.hpp>
+
+#include "core/config.hpp"
+#include "core/math_utils.hpp"
+#include "world/terrain.hpp"
+
+namespace trails {
+namespace {
+
+using math::clamp;
+using math::clamp01;
+using math::damp;
+using math::lerp;
+
+constexpr glm::vec3 kLocalUp{0.0f, 1.0f, 0.0f};
+constexpr glm::vec3 kLocalForward{0.0f, 0.0f, 1.0f};
+// Chassis space is right-handed with +Z forward and +Y up, so local +X is the
+// rider's *left*. The rider's right is cross(forward, up).
+constexpr glm::vec3 kLocalX{1.0f, 0.0f, 0.0f};
+constexpr glm::vec3 kWorldUp{0.0f, 1.0f, 0.0f};
+
+/** Distance from the suspension mount down to the ground at zero compression. */
+constexpr float kRayLength = bike::kSusRestLength + bike::kWheelRadius;
+
+/** Static compression under the bike's own weight. */
+constexpr float kStaticCompression =
+    bike::kMass * sim::kGravity / (2.0f * bike::kSusStiffness);
+
+/** Centre of mass height above the axle line. */
+constexpr float kComHeight = -bike::kAxleY;
+
+/** Mount point in chassis space. Index 0 is the rear wheel, 1 the front. */
+glm::vec3 localMount(int index) {
+  return glm::vec3(0.0f, bike::kMountY,
+                   index == 0 ? -bike::kZAxleOffset : bike::kZAxleOffset);
+}
+
+float axisZ(int index) { return index == 0 ? -bike::kZAxleOffset : bike::kZAxleOffset; }
+
+}  // namespace
+
+Bike::Bike() { reset(glm::vec3(0.0f), 0.0f); }
+
+float Bike::restHeightAboveGround() {
+  return (kRayLength - kStaticCompression) - bike::kMountY;
+}
+
+void Bike::reset(const glm::vec3& position, float yaw) {
+  spawnPosition_ = position;
+  spawnYaw_ = yaw;
+
+  yaw_ = yaw;
+  yawRate_ = 0.0f;
+  steerAngle_ = 0.0f;
+  roll_ = 0.0f;
+  pitchOffset_ = 0.0f;
+  pitchOffsetRate_ = 0.0f;
+  suspensionPitchTorque_ = 0.0f;
+  angularVelocity_ = glm::vec3(0.0f);
+  velocity_ = glm::vec3(0.0f);
+
+  const float groundY = terrain::height(position.x, position.z);
+  position_ = glm::vec3(position.x, groundY + restHeightAboveGround(), position.z);
+  orientation_ = math::quatFromBasis(glm::vec3(std::sin(yaw_), 0.0f, std::cos(yaw_)),
+                                     terrain::normal(position.x, position.z));
+
+  for (WheelState& w : wheels_) {
+    w = WheelState{};
+    w.compression = kStaticCompression;
+    w.contactNormal = terrain::normal(position.x, position.z);
+  }
+  groundNormal_ = terrain::normal(position.x, position.z);
+  airborne_ = false;
+  airTime_ = 0.0f;
+  groundedTime_ = 1.0f;
+  airborneGrace_ = 0.0f;
+  lastLandingImpact_ = 0.0f;
+  topSpeed_ = 0.0f;
+
+  tucked_ = false;
+  preloadCharge_ = 0.0f;
+  preloadHeld_ = false;
+
+  state_ = RideState::kRiding;
+  crashTimer_ = 0.0f;
+  tumbleVelocity_ = glm::vec3(0.0f);
+  tumbleAxis_ = glm::vec3(1.0f, 0.0f, 0.0f);
+  tumbleSpin_ = 0.0f;
+}
+
+float Bike::crashProgress() const {
+  return clamp01(crashTimer_ / bike::kTumbleDuration);
+}
+
+float Bike::crashAlpha() const {
+  if (state_ != RideState::kTumbling) return 1.0f;
+  if (crashTimer_ <= bike::kTumbleDuration) return 1.0f;
+  return clamp01(1.0f - (crashTimer_ - bike::kTumbleDuration) / bike::kFadeDuration);
+}
+
+glm::vec3 Bike::forward() const { return glm::normalize(orientation_ * kLocalForward); }
+glm::vec3 Bike::up() const { return glm::normalize(orientation_ * kLocalUp); }
+glm::vec3 Bike::right() const { return glm::normalize(orientation_ * -kLocalX); }
+
+float Bike::speed() const {
+  return std::sqrt(velocity_.x * velocity_.x + velocity_.z * velocity_.z);
+}
+
+float Bike::forwardSpeed() const {
+  const glm::vec3 f = forward();
+  const glm::vec3 flat(f.x, 0.0f, f.z);
+  const float len = glm::length(flat);
+  if (len < 1e-5f) return 0.0f;
+  return glm::dot(velocity_, flat / len);
+}
+
+glm::vec3 Bike::wheelAxleLocal(int index) const {
+  const float travel = bike::kSusRestLength - wheels_[index].compression;
+  return glm::vec3(0.0f, bike::kMountY - travel, axisZ(index));
+}
+
+void Bike::updateSuspension() {
+  const glm::vec3 chassisUp = up();
+  const float vUp = glm::dot(velocity_, chassisUp);
+
+  float totalLoad = 0.0f;
+  float pitchTorque = 0.0f;
+  glm::vec3 normalSum(0.0f);
+  int contacts = 0;
+
+  for (int i = 0; i < 2; ++i) {
+    WheelState& w = wheels_[i];
+    w.grounded = false;
+    w.load = 0.0f;
+    w.compression = 0.0f;
+
+    const glm::vec3 mount = position_ + orientation_ * localMount(i);
+    const terrain::RayHit hit = terrain::raycast(mount, -chassisUp, kRayLength);
+    if (!hit.hit) continue;  // wheel hangs in the air
+
+    w.grounded = true;
+    w.contactPoint = hit.point;
+    w.contactNormal = hit.normal;
+    w.compression = clamp(kRayLength - hit.distance, 0.0f, bike::kSusMaxTravel);
+
+    float force = bike::kSusStiffness * w.compression - bike::kSusDamping * vUp;
+    if (w.compression >= bike::kSusMaxTravel - 1e-4f) {
+      force += bike::kSusStiffness * bike::kSusMaxTravel * 2.0f;  // bottom-out
+    }
+    force = clamp(force, 0.0f, bike::kSusStiffness * bike::kSusMaxTravel * 8.0f);
+
+    w.load = force;
+    totalLoad += force;
+    normalSum += hit.normal;
+    ++contacts;
+
+    // Torque about the lateral axis: a wheel pushing up behind the centre of
+    // mass pitches the nose down, one ahead of it lifts the nose.
+    pitchTorque += -axisZ(i) * force;
+  }
+
+  if (contacts > 0) groundNormal_ = glm::normalize(normalSum);
+  suspensionPitchTorque_ = pitchTorque;
+
+  // Both springs push straight up the chassis axis.
+  velocity_ += chassisUp * (totalLoad / bike::kMass) * sim::kFixedDt;
+}
+
+void Bike::updateOrientation(const BikeInput& input, float dt) {
+  glm::vec3 upTarget =
+      glm::normalize(glm::mix(kWorldUp, groundNormal_, airborne_ ? 0.0f : 0.9f));
+  const glm::vec3 heading(std::sin(yaw_), 0.0f, std::cos(yaw_));
+  glm::vec3 fwdTarget = heading - upTarget * glm::dot(heading, upTarget);
+  if (glm::dot(fwdTarget, fwdTarget) < 1e-6f) fwdTarget = glm::vec3(0.0f, 0.0f, 1.0f);
+
+  if (airborne_) {
+    // The player commands a rotation *rate* per axis, and the chassis eases onto
+    // it. Pitch is about the chassis lateral axis (local +X is the rider's left,
+    // so a positive rate about it drops the nose), whip is roll about the
+    // chassis forward axis, and the flat spin is about world up.
+    const glm::vec3 pitchAxis = orientation_ * kLocalX;
+    const glm::vec3 rollAxis = orientation_ * kLocalForward;
+
+    float pitchInput = clamp(input.pitch, -1.0f, 1.0f);
+    // A mid-air axis can still be settling back to zero; without this the bike
+    // would slowly auto-flip itself over on every jump.
+    if (std::abs(pitchInput) < bike::kAirPitchDeadzone) pitchInput = 0.0f;
+    const float rollInput = clamp(input.roll, -1.0f, 1.0f);
+    const float yawInput = clamp(input.spin, -1.0f, 1.0f);
+
+    glm::vec3 targetOmega(0.0f);
+    targetOmega += pitchAxis * (pitchInput * bike::kAirPitchRate);
+    targetOmega += rollAxis * (rollInput * bike::kAirRollRate);
+    targetOmega += kWorldUp * (yawInput * bike::kAirYawRate);
+
+    // Self-levelling only gets the leftovers: the stronger the player's demand,
+    // the less the bike argues with them. Hands off, it gently squares up.
+    const float demand =
+        clamp01(std::max(std::abs(pitchInput),
+                         std::max(std::abs(rollInput), std::abs(yawInput))));
+    if (demand < 1.0f) {
+      const glm::quat level =
+          math::quatFromBasis(glm::vec3(std::sin(yaw_), 0.0f, std::cos(yaw_)), kWorldUp);
+      glm::quat delta = glm::normalize(glm::inverse(orientation_) * level);
+      if (delta.w < 0.0f) delta = -delta;  // always take the short way round
+      const float angle = glm::angle(delta);
+      if (angle > 1e-4f) {
+        targetOmega +=
+            glm::axis(delta) * (angle * bike::kAirLevelRate * (1.0f - demand));
+      }
+    }
+
+    angularVelocity_ = damp(angularVelocity_, targetOmega, bike::kAirControlRate, dt);
+
+    const glm::quat spin(0.0f, angularVelocity_.x, angularVelocity_.y,
+                         angularVelocity_.z);
+    orientation_ = glm::normalize(orientation_ + spin * orientation_ * (0.5f * dt));
+    return;
+  }
+
+  const glm::quat target =
+      math::quatFromBasis(fwdTarget, upTarget) *
+      glm::angleAxis(roll_, glm::vec3(0.0f, 0.0f, 1.0f)) *
+      glm::angleAxis(pitchOffset_, glm::vec3(1.0f, 0.0f, 0.0f));
+
+  const float rate =
+      groundedTime_ < 0.25f ? bike::kSettleRate * 1.7f : bike::kSettleRate;
+  orientation_ =
+      glm::normalize(glm::slerp(orientation_, target, 1.0f - std::exp(-rate * dt)));
+  angularVelocity_ = glm::vec3(0.0f);
+}
+
+LandingVerdict Bike::judgeLanding(const LandingSample& sample) {
+  LandingVerdict verdict;
+
+  // 1. Bike-up alignment against the surface the wheels found. This is the one
+  //    factor with no "it was only a graze" escape: more than 45 deg off the
+  //    surface normal means the bike is on its side, and that is a crash however
+  //    gently it got there.
+  if (sample.upAngle > bike::kCrashUpAngle) {
+    verdict.crash = true;
+    verdict.factor = LandingFactor::kUpAlignment;
+    return verdict;
+  }
+  // 2. Facing versus direction of travel. Only meaningful if you arrived with
+  //    some pace - a slow, sideways roll-in should just be awkward. This guard,
+  //    and the one on the residual spin below, are what keep a light touch-down
+  //    harmless: brush the ground slowly and neither of them can fire.
+  if (sample.headingError > bike::kCrashHeadingAngle &&
+      sample.impactSpeed > bike::kCrashHeadingImpact) {
+    verdict.crash = true;
+    verdict.factor = LandingFactor::kHeading;
+    return verdict;
+  }
+  // 3a. Impact speed along the surface normal.
+  if (sample.impactSpeed > bike::kCrashImpactSpeed) {
+    verdict.crash = true;
+    verdict.factor = LandingFactor::kImpactSpeed;
+    return verdict;
+  }
+  // 3b. Still rotating hard when the wheels touched. Front-wheel-first on its own
+  //     is deliberately not a factor here - it is a recoverable landing.
+  if (sample.spinRate > bike::kCrashSpinRate &&
+      sample.impactSpeed > bike::kCrashSpinImpact) {
+    verdict.crash = true;
+    verdict.factor = LandingFactor::kResidualSpin;
+  }
+  return verdict;
+}
+
+bool Bike::judgeTouchdown(const glm::vec3& surfaceNormal, bool hadContact,
+                          float impactSpeed) {
+  LandingSample sample;
+  sample.impactSpeed = std::max(impactSpeed, 0.0f);
+  sample.spinRate = glm::length(angularVelocity_);
+
+  const glm::vec3 chassisUp = up();
+  sample.upAngle = std::acos(clamp(glm::dot(chassisUp, surfaceNormal), -1.0f, 1.0f));
+
+  const glm::vec3 travel(velocity_.x, 0.0f, velocity_.z);
+  const glm::vec3 facing(forward().x, 0.0f, forward().z);
+  if (glm::dot(travel, travel) > 1.0f && glm::dot(facing, facing) > 1e-4f) {
+    sample.headingError = std::acos(
+        clamp(glm::dot(glm::normalize(travel), glm::normalize(facing)), -1.0f, 1.0f));
+  }
+
+  const LandingVerdict verdict = judgeLanding(sample);
+  lastLandingImpact_ = sample.impactSpeed;
+  if (verdict.crash) beginTumble();
+  (void)hadContact;
+  return verdict.crash;
+}
+
+void Bike::beginTumble() {
+  state_ = RideState::kTumbling;
+  crashTimer_ = 0.0f;
+
+  // Keep the momentum the rider arrived with, add a little pop, and spin
+  // end-over-end about the axis perpendicular to the direction of travel.
+  tumbleVelocity_ = velocity_ * 0.75f;
+  tumbleVelocity_.y = std::max(tumbleVelocity_.y, 0.0f) + 3.4f;
+
+  const glm::vec3 travel(velocity_.x, 0.0f, velocity_.z);
+  if (glm::dot(travel, travel) > 0.25f) {
+    tumbleAxis_ = glm::normalize(glm::cross(kWorldUp, glm::normalize(travel)));
+  } else {
+    tumbleAxis_ = orientation_ * kLocalX;
+  }
+  tumbleSpin_ = bike::kTumbleSpin;
+
+  velocity_ = glm::vec3(0.0f);
+  angularVelocity_ = glm::vec3(0.0f);
+  roll_ = 0.0f;
+  pitchOffset_ = 0.0f;
+  pitchOffsetRate_ = 0.0f;
+  preloadCharge_ = 0.0f;
+  preloadHeld_ = false;
+  airborne_ = true;
+}
+
+void Bike::stepTumble(float dt) {
+  crashTimer_ += dt;
+
+  // Scripted, not a ragdoll: fly, spin, grind along the dirt, then fade out and
+  // let the respawn take over.
+  tumbleVelocity_.y -= sim::kGravity * dt;
+  position_ += tumbleVelocity_ * dt;
+
+  const float floorY =
+      terrain::height(position_.x, position_.z) + bike::kBodyContactClearance;
+  if (position_.y < floorY) {
+    position_.y = floorY;
+    if (tumbleVelocity_.y < 0.0f) tumbleVelocity_.y = 0.0f;
+    tumbleVelocity_.x *= 0.90f;
+    tumbleVelocity_.z *= 0.90f;
+    tumbleSpin_ *= 0.94f;  // dirt scrubs the spin off
+  }
+
+  const glm::quat tumble =
+      glm::angleAxis(tumbleSpin_ * dt, tumbleAxis_) *
+      glm::angleAxis(bike::kTumbleYawSpin * dt, kWorldUp);
+  orientation_ = glm::normalize(tumble * orientation_);
+
+  for (WheelState& w : wheels_) {
+    w.spinRate = damp(w.spinRate, 6.0f, 1.5f, dt);
+    w.spinAngle += w.spinRate * dt;
+  }
+
+  if (crashTimer_ >= bike::kRespawnDelay) reset(spawnPosition_, spawnYaw_);
+}
+
+void Bike::step(const BikeInput& input, float dt) {
+  if (dt <= 0.0f) return;
+  if (input.reset) {
+    reset(spawnPosition_, spawnYaw_);
+    return;
+  }
+  if (state_ == RideState::kTumbling) {
+    stepTumble(dt);
+    return;
+  }
+
+  const float throttle = clamp(input.throttle, -1.0f, 1.0f);
+  const float steerInput = clamp(input.steer, -1.0f, 1.0f);
+
+  const glm::vec3 chassisUp = up();
+  const glm::vec3 chassisFwd = forward();
+
+  tucked_ = input.tuck;
+
+  // --- 1. Suspension -------------------------------------------------------
+  updateSuspension();
+
+  const bool hadContact = wheels_[0].grounded || wheels_[1].grounded;
+  airborneGrace_ = hadContact ? 0.12f : std::max(0.0f, airborneGrace_ - dt);
+  const bool wasAirborne = airborne_;
+  const bool grounded = hadContact || airborneGrace_ > 0.0f;
+  airborne_ = !grounded;
+
+  const bool landed = wasAirborne && !airborne_;
+  const float airTimeAtTouchdown = airTime_;
+
+  if (airborne_) {
+    airTime_ += dt;
+    groundedTime_ = 0.0f;
+  } else {
+    airTime_ = 0.0f;
+    groundedTime_ += dt;
+    if (landed && airTimeAtTouchdown > 0.05f) {
+      lastLandingImpact_ = std::max(-glm::dot(velocity_, chassisUp), 0.0f);
+    }
+  }
+
+  // --- 2. Traction plane ---------------------------------------------------
+  const glm::vec3 groundUp =
+      airborne_ ? chassisUp : glm::normalize(glm::mix(chassisUp, groundNormal_, 0.75f));
+  glm::vec3 groundFwd = chassisFwd - groundUp * glm::dot(chassisFwd, groundUp);
+  if (glm::dot(groundFwd, groundFwd) < 1e-6f) groundFwd = glm::vec3(0.0f, 0.0f, 1.0f);
+  groundFwd = glm::normalize(groundFwd);
+  const glm::vec3 groundRight = glm::normalize(glm::cross(groundFwd, groundUp));
+
+  const float vF = glm::dot(velocity_, groundFwd);
+  const float vR = glm::dot(velocity_, groundRight);
+
+  glm::vec3 accel(0.0f, -sim::kGravity, 0.0f);
+
+  if (!airborne_) {
+    if (throttle > 0.0f) {
+      accel += groundFwd * (throttle * bike::kPedalForce / bike::kMass);
+    } else if (throttle < 0.0f && std::abs(vF) > 0.05f) {
+      // Brakes always oppose the direction of travel.
+      const float direction = vF > 0.0f ? 1.0f : -1.0f;
+      accel += groundFwd * (-direction * -throttle * bike::kBrakeForce / bike::kMass);
+    }
+
+    accel += groundFwd * (-bike::kRollResist * vF / bike::kMass);
+
+    // Tyre grip: bleed sideways velocity, less of it at speed so fast corners
+    // drift a little instead of railing.
+    const float speedNorm = clamp01(std::abs(vF) / bike::kMaxSpeed);
+    const float grip = lerp(bike::kGripLowSpeed, bike::kGripHighSpeed, speedNorm);
+    accel += groundRight * (-clamp(vR, -10.0f, 10.0f) * grip);
+  }
+
+  // --- 3. Preload jump -----------------------------------------------------
+  // Hold to squash the springs into the dirt, release to pop. The charge fills
+  // over kPreloadChargeTime, so a panicked tap still gives a small hop. The pop
+  // is an impulse rather than a modelled spring rebound: that is what keeps it
+  // repeatable at 30 m/s.
+  if (!airborne_ && input.preload) {
+    preloadCharge_ = clamp01(preloadCharge_ + dt / bike::kPreloadChargeTime);
+    accel -= groundUp * bike::kPreloadAccel;
+  }
+  if (preloadHeld_ && !input.preload) {
+    if (!airborne_ && preloadCharge_ >= bike::kMinJumpCharge) {
+      velocity_ += groundUp * (bike::kJumpSpeed * preloadCharge_);
+    }
+    preloadCharge_ = 0.0f;
+  }
+  preloadHeld_ = input.preload;
+
+  // --- 4. Drag (the tuck is the rider getting low out of the wind) ---------
+  const float dragCoefficient = bike::kAirDrag * (tucked_ ? bike::kTuckDragScale : 1.0f);
+  const float vmag = glm::length(velocity_);
+  if (vmag > 0.05f) {
+    accel += -(velocity_ / vmag) * (dragCoefficient * vmag * vmag / bike::kMass);
+  }
+
+  velocity_ += accel * dt;
+
+  const float speedCap = bike::kMaxSpeed * (tucked_ ? bike::kTuckSpeedGain : 1.0f);
+  const float horizontalSpeed = speed();
+  if (horizontalSpeed > speedCap) {
+    const float scale = speedCap / horizontalSpeed;
+    velocity_.x *= scale;
+    velocity_.z *= scale;
+  }
+
+  position_ += velocity_ * dt;
+
+  // --- 5. Steering ---------------------------------------------------------
+  {
+    const float speedNorm = clamp01(std::abs(vF) / bike::kMaxSpeed);
+    const float maxRate = lerp(bike::kMaxSteerRate, bike::kMinSteerRate, speedNorm);
+    const float airborneScale = airborne_ ? 0.45f : 1.0f;
+    // Heading is (sin yaw, 0, cos yaw): steering right means yaw decreases.
+    const float targetYawRate = -steerInput * maxRate * airborneScale;
+    yawRate_ = damp(yawRate_, targetYawRate, 9.0f, dt);
+    yaw_ += yawRate_ * dt;
+    steerAngle_ = damp(steerAngle_, -steerInput * 0.42f, 10.0f, dt);
+  }
+
+  // --- 6. Lean -------------------------------------------------------------
+  {
+    // Positive roll tips the bike toward the rider's right (see updateOrientation),
+    // which is the way a right-hand turn leans, so steer and lean share a sign.
+    const float speedNorm = clamp01(std::abs(vF) / 14.0f);
+    const float leanTarget = airborne_ ? 0.0f : steerInput * bike::kLeanMax * speedNorm;
+    roll_ = damp(roll_, leanTarget, airborne_ ? 3.0f : 6.5f, dt);
+  }
+
+  // --- 7. Pitch spring: weight transfer plus what the wheels are doing -----
+  {
+    const float vFAfter = glm::dot(velocity_, groundFwd);
+    const float longitudinalAccel = (vFAfter - vF) / dt;
+    const float torque =
+        -longitudinalAccel * bike::kMass * kComHeight + suspensionPitchTorque_;
+    const float target =
+        clamp(torque / bike::kPitchSpring, -bike::kPitchClamp, bike::kPitchClamp);
+    const float omega = bike::kPitchRate;
+    const float pitchAccel = (omega * omega) * (target - pitchOffset_) -
+                             2.0f * bike::kPitchDamping * omega * pitchOffsetRate_;
+    pitchOffsetRate_ += pitchAccel * dt;
+    pitchOffset_ = clamp(pitchOffset_ + pitchOffsetRate_ * dt,
+                         -bike::kPitchClamp * 1.6f, bike::kPitchClamp * 1.6f);
+  }
+
+  // --- 8. Wheels -----------------------------------------------------------
+  for (int i = 0; i < 2; ++i) {
+    WheelState& w = wheels_[i];
+    const float targetSpin = airborne_ ? w.spinRate : vF / bike::kWheelRadius;
+    w.spinRate = damp(w.spinRate, targetSpin, airborne_ ? 0.35f : 22.0f, dt);
+    w.spinAngle += w.spinRate * dt;
+  }
+
+  updateOrientation(input, dt);
+
+  // --- 9. Safety net: the chassis can never end up under the terrain -------
+  {
+    float groundY = -1e9f;
+    for (int i = 0; i < 2; ++i) {
+      const glm::vec3 axle = position_ + orientation_ * wheelAxleLocal(i);
+      groundY = std::max(groundY, terrain::height(axle.x, axle.z));
+    }
+    const float minY = groundY + (kRayLength - bike::kSusMaxTravel) - bike::kMountY;
+    if (position_.y < minY) {
+      position_.y = minY;
+      if (velocity_.y < 0.0f) velocity_.y = 0.0f;
+    }
+  }
+
+  // --- 10. Landing judgement ----------------------------------------------
+  if (landed && airTimeAtTouchdown > bike::kLandingMinAirTime) {
+    const float closing = -glm::dot(velocity_, groundNormal_);
+    judgeTouchdown(groundNormal_, hadContact, closing);
+    if (state_ == RideState::kTumbling) return;
+  } else if (airborne_ && airTime_ > bike::kLandingMinAirTime) {
+    // A bike that lands on its side has no wheel ray pointing at the ground, so
+    // the frame reaching the dirt is the only contact there is left to judge.
+    const float groundY = terrain::height(position_.x, position_.z);
+    if (position_.y - groundY < bike::kBodyContactClearance) {
+      const glm::vec3 n = terrain::normal(position_.x, position_.z);
+      const float closing = -glm::dot(velocity_, n);
+      judgeTouchdown(n, false, closing);
+      if (state_ == RideState::kTumbling) return;
+    }
+  }
+
+  const float spd = speed();
+  if (spd > topSpeed_) topSpeed_ = spd;
+}
+
+}  // namespace trails
