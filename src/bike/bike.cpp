@@ -15,6 +15,7 @@ namespace {
 using math::clamp;
 using math::clamp01;
 using math::damp;
+using math::kPi;
 using math::lerp;
 
 constexpr glm::vec3 kLocalUp{0.0f, 1.0f, 0.0f};
@@ -74,6 +75,10 @@ void Bike::reset(const glm::vec3& position, float yaw) {
     w.compression = kStaticCompression;
     w.contactNormal = terrain::normal(position.x, position.z);
   }
+  for (int i = 0; i < 2; ++i) {
+    wheelPrevDistance_[i] = 0.0f;
+    wheelRayValid_[i] = false;  // the damper starts from rest, not from a stale ray
+  }
   groundNormal_ = terrain::normal(position.x, position.z);
   airborne_ = false;
   airTime_ = 0.0f;
@@ -85,6 +90,12 @@ void Bike::reset(const glm::vec3& position, float yaw) {
   tucked_ = false;
   preloadCharge_ = 0.0f;
   preloadHeld_ = false;
+
+  // A reset abandons whatever was in the air; the session score stays.
+  beginAirTracking();
+  pendingPoints_ = 0;
+  comboMultiplier_ = 1;
+  comboTimer_ = 0.0f;
 
   state_ = RideState::kRiding;
   crashTimer_ = 0.0f;
@@ -124,9 +135,8 @@ glm::vec3 Bike::wheelAxleLocal(int index) const {
   return glm::vec3(0.0f, bike::kMountY - travel, axisZ(index));
 }
 
-void Bike::updateSuspension() {
+void Bike::updateSuspension(float dt) {
   const glm::vec3 chassisUp = up();
-  const float vUp = glm::dot(velocity_, chassisUp);
 
   float totalLoad = 0.0f;
   float pitchTorque = 0.0f;
@@ -141,14 +151,34 @@ void Bike::updateSuspension() {
 
     const glm::vec3 mount = position_ + orientation_ * localMount(i);
     const terrain::RayHit hit = terrain::raycast(mount, -chassisUp, kRayLength);
-    if (!hit.hit) continue;  // wheel hangs in the air
+    if (!hit.hit) {
+      wheelRayValid_[i] = false;  // hanging: the next contact starts a fresh stroke
+      continue;
+    }
 
     w.grounded = true;
     w.contactPoint = hit.point;
     w.contactNormal = hit.normal;
     w.compression = clamp(kRayLength - hit.distance, 0.0f, bike::kSusMaxTravel);
 
-    float force = bike::kSusStiffness * w.compression - bike::kSusDamping * vUp;
+    // The damper runs off how fast the suspension is actually telescoping - the
+    // rate this wheel's ray is shortening - and not off the chassis' own
+    // velocity along its up axis. On a slope those two are very different: at
+    // 20 m/s down a grade the chassis carries several metres per second along
+    // an up axis that lags the ground normal, while a constant grade barely
+    // compresses the suspension at all. Feeding the chassis velocity to the
+    // damper therefore invented a couple of thousand newtons of lift per wheel
+    // and punched the bike off the ground - the chatter and the launching off
+    // fast descents. Measuring the travel keeps the rail flat at speed and
+    // leaves the damper free to do its real job on landings.
+    float travelRate = 0.0f;  // positive while compressing
+    if (wheelRayValid_[i] && dt > 0.0f) {
+      travelRate = (wheelPrevDistance_[i] - hit.distance) / dt;
+    }
+    wheelPrevDistance_[i] = hit.distance;
+    wheelRayValid_[i] = true;
+
+    float force = bike::kSusStiffness * w.compression + bike::kSusDamping * travelRate;
     if (w.compression >= bike::kSusMaxTravel - 1e-4f) {
       force += bike::kSusStiffness * bike::kSusMaxTravel * 2.0f;  // bottom-out
     }
@@ -220,6 +250,10 @@ void Bike::updateOrientation(const BikeInput& input, float dt) {
     const glm::quat spin(0.0f, angularVelocity_.x, angularVelocity_.y,
                          angularVelocity_.z);
     orientation_ = glm::normalize(orientation_ + spin * orientation_ * (0.5f * dt));
+
+    // Milestone 4: the rotation that just happened is what the trick system is
+    // scored on, so it is sampled here, straight off the integrated chassis.
+    accumulateAirRotation(dt);
     return;
   }
 
@@ -354,6 +388,130 @@ void Bike::stepTumble(float dt) {
   if (crashTimer_ >= bike::kRespawnDelay) reset(spawnPosition_, spawnYaw_);
 }
 
+// --- Tricks and scoring ----------------------------------------------------
+// Everything here is measured off the rotation the chassis actually made, never
+// off the key the rider was holding. The counters are signed, which is what
+// lets a flip be told from a backflip and a whip from a swing the other way.
+
+void Bike::beginAirTracking() {
+  airPitchRot_ = 0.0f;
+  airRollRot_ = 0.0f;
+  airYawRot_ = 0.0f;
+  airWhipSteps_ = 0;
+  airFlipCount_ = 0;
+  airSpinCount_ = 0;
+}
+
+void Bike::accumulateAirRotation(float dt) {
+  // Project this step's angular velocity onto the three axes the tricks are
+  // named after. These are the chassis's own axes, taken as they are right now:
+  // half way through a flip a "flip" is still rotation about the bike's lateral
+  // axis, not the world's.
+  const glm::vec3 pitchAxis = orientation_ * kLocalX;       // flips
+  const glm::vec3 rollAxis = orientation_ * kLocalForward;  // whips
+  airPitchRot_ += glm::dot(angularVelocity_, pitchAxis) * dt;
+  airRollRot_ += glm::dot(angularVelocity_, rollAxis) * dt;
+  airYawRot_ += glm::dot(angularVelocity_, kWorldUp) * dt;
+  raiseCompletedTricks();
+}
+
+void Bike::raiseCompletedTricks() {
+  // Whips pay by the whole 45 deg of swing, each step on top of the last, so
+  // leaning further is worth more than flicking it and letting go. Each step
+  // pays for its own 45 deg - 126 points apiece, 504 for a full 180 - which is
+  // what keeps a long hold from being paid for twice over.
+  const float whipStep = tricks::kWhipStepDegrees * kPi / 180.0f;
+  const int whipStepPoints =
+      static_cast<int>(std::lround(tricks::kWhipStepDegrees * tricks::kWhipPointsPerDeg));
+  const int whipSteps = static_cast<int>(std::abs(airRollRot_) / whipStep);
+  while (airWhipSteps_ < whipSteps) {
+    ++airWhipSteps_;
+    TrickAward award;
+    award.kind = TrickAward::Kind::kWhip;
+    award.amount =
+        static_cast<int>(std::lround(airWhipSteps_ * tricks::kWhipStepDegrees));
+    award.points = whipStepPoints;
+    award.backwards = airRollRot_ < 0.0f;
+    pendingPoints_ += award.points;
+    pushAward(award);
+  }
+
+  // A flip is a whole 360 about the chassis lateral axis. Anything short of
+  // that is not a flip at all - it just lands the rider on their head.
+  const int flips = static_cast<int>(std::abs(airPitchRot_) / (2.0f * kPi));
+  while (airFlipCount_ < flips) {
+    ++airFlipCount_;
+    TrickAward award;
+    award.kind = TrickAward::Kind::kFlip;
+    award.amount = airFlipCount_;
+    award.points = tricks::kFlipPoints;
+    award.backwards = airPitchRot_ < 0.0f;
+    pendingPoints_ += award.points;
+    pushAward(award);
+  }
+
+  // ...and a spin is a whole 360 of yaw.
+  const int spins = static_cast<int>(std::abs(airYawRot_) / (2.0f * kPi));
+  while (airSpinCount_ < spins) {
+    ++airSpinCount_;
+    TrickAward award;
+    award.kind = TrickAward::Kind::kSpin;
+    award.amount = airSpinCount_ * 360;
+    award.points = tricks::kSpinPoints;
+    award.backwards = airYawRot_ < 0.0f;
+    pendingPoints_ += award.points;
+    pushAward(award);
+  }
+}
+
+void Bike::bankPending() {
+  // A clean landing with nothing earned is just a clean landing: it neither pays
+  // nor extends the chain.
+  if (pendingPoints_ <= 0) return;
+
+  const int payout = pendingPoints_ * comboMultiplier_;
+  score_ += payout;
+  if (payout > bestTrick_) bestTrick_ = payout;
+
+  TrickAward bank;
+  bank.kind = TrickAward::Kind::kBank;
+  bank.points = payout;
+  bank.multiplier = comboMultiplier_;
+  pushAward(bank);
+  pendingPoints_ = 0;
+
+  // The multiplier in force is spent on this payout, then steps up for whatever
+  // comes next inside the window.
+  const int before = comboMultiplier_;
+  if (comboMultiplier_ < tricks::kMaxMultiplier) ++comboMultiplier_;
+  comboTimer_ = tricks::kComboWindow;
+  if (comboMultiplier_ > bestCombo_) bestCombo_ = comboMultiplier_;
+  if (comboMultiplier_ > before) {
+    TrickAward chain;
+    chain.kind = TrickAward::Kind::kCombo;
+    chain.multiplier = comboMultiplier_;
+    pushAward(chain);
+  }
+}
+
+void Bike::discardPending() {
+  // The dirt takes the trick but never the banked score: that is the whole point
+  // of calling the points pending.
+  pendingPoints_ = 0;
+  comboMultiplier_ = 1;
+  comboTimer_ = 0.0f;
+}
+
+void Bike::pushAward(const TrickAward& award) {
+  if (awardCount_ < tricks::kMaxPopups) {
+    awards_[awardCount_++] = award;
+    return;
+  }
+  // Queue full: drop the oldest, so the newest award is always the one shown.
+  for (int i = 1; i < tricks::kMaxPopups; ++i) awards_[i - 1] = awards_[i];
+  awards_[tricks::kMaxPopups - 1] = award;
+}
+
 void Bike::step(const BikeInput& input, float dt) {
   if (dt <= 0.0f) return;
   if (input.reset) {
@@ -374,7 +532,7 @@ void Bike::step(const BikeInput& input, float dt) {
   tucked_ = input.tuck;
 
   // --- 1. Suspension -------------------------------------------------------
-  updateSuspension();
+  updateSuspension(dt);
 
   const bool hadContact = wheels_[0].grounded || wheels_[1].grounded;
   airborneGrace_ = hadContact ? 0.12f : std::max(0.0f, airborneGrace_ - dt);
@@ -394,7 +552,16 @@ void Bike::step(const BikeInput& input, float dt) {
     if (landed && airTimeAtTouchdown > 0.05f) {
       lastLandingImpact_ = std::max(-glm::dot(velocity_, chassisUp), 0.0f);
     }
+    // The combo is a chain of landings, so its window only runs with the wheels
+    // down: a long flight neither burns the chain nor extends it.
+    if (comboTimer_ > 0.0f) {
+      comboTimer_ = std::max(0.0f, comboTimer_ - dt);
+      if (comboTimer_ <= 0.0f) comboMultiplier_ = 1;
+    }
   }
+
+  // Wheels just left the ground: this is where the trick counting starts.
+  if (!wasAirborne && airborne_) beginAirTracking();
 
   // --- 2. Traction plane ---------------------------------------------------
   const glm::vec3 groundUp =
@@ -512,23 +679,33 @@ void Bike::step(const BikeInput& input, float dt) {
 
   // --- 9. Safety net: the chassis can never end up under the terrain -------
   {
-    float groundY = -1e9f;
-    for (int i = 0; i < 2; ++i) {
-      const glm::vec3 axle = position_ + orientation_ * wheelAxleLocal(i);
-      groundY = std::max(groundY, terrain::height(axle.x, axle.z));
-    }
+    // The floor is measured under the chassis itself, not under the two axles.
+    // The axle further uphill stands on higher ground, so taking the higher of
+    // the two lifted the floor above the normal ride height: on any real grade
+    // the net then fired on every frame the bike spent simply riding, and it
+    // answered by cancelling the descent outright. That is what punched the bike
+    // off the hill and left it porpoising down the fall line at speed.
+    const float groundY = terrain::height(position_.x, position_.z);
     const float minY = groundY + (kRayLength - bike::kSusMaxTravel) - bike::kMountY;
     if (position_.y < minY) {
       position_.y = minY;
-      if (velocity_.y < 0.0f) velocity_.y = 0.0f;
+      // Stop only the motion into the surface. Zeroing the world-vertical
+      // component threw away the several metres per second the bike carries
+      // *along* a steep slope - exactly the speed it needs to stay on the ground.
+      const glm::vec3 n = terrain::normal(position_.x, position_.z);
+      const float intoSurface = glm::dot(velocity_, n);
+      if (intoSurface < 0.0f) velocity_ -= n * intoSurface;
     }
   }
 
   // --- 10. Landing judgement ----------------------------------------------
   if (landed && airTimeAtTouchdown > bike::kLandingMinAirTime) {
     const float closing = -glm::dot(velocity_, groundNormal_);
-    judgeTouchdown(groundNormal_, hadContact, closing);
-    if (state_ == RideState::kTumbling) return;
+    if (judgeTouchdown(groundNormal_, hadContact, closing)) {
+      discardPending();
+      return;
+    }
+    bankPending();
   } else if (airborne_ && airTime_ > bike::kLandingMinAirTime) {
     // A bike that lands on its side has no wheel ray pointing at the ground, so
     // the frame reaching the dirt is the only contact there is left to judge.
@@ -536,8 +713,11 @@ void Bike::step(const BikeInput& input, float dt) {
     if (position_.y - groundY < bike::kBodyContactClearance) {
       const glm::vec3 n = terrain::normal(position_.x, position_.z);
       const float closing = -glm::dot(velocity_, n);
-      judgeTouchdown(n, false, closing);
-      if (state_ == RideState::kTumbling) return;
+      if (judgeTouchdown(n, false, closing)) {
+        discardPending();
+        return;
+      }
+      bankPending();
     }
   }
 

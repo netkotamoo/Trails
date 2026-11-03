@@ -2,6 +2,8 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 
+#include "core/config.hpp"
+
 namespace trails {
 
 /**
@@ -58,6 +60,23 @@ struct WheelState {
   float spinAngle = 0.0f;  // radians, visual
   float spinRate = 0.0f;   // rad/s
   float slip = 0.0f;       // 0..1, drive force over available traction
+};
+
+/**
+ * One thing the rider earned in the air, raised the moment it was completed.
+ *
+ * Points live on the award so the HUD can say "+1000" without knowing anything
+ * about how tricks are scored, and the trick kinds are kept apart so a whip can
+ * be drawn differently from a flip.
+ */
+struct TrickAward {
+  enum class Kind { kWhip, kFlip, kSpin, kBank, kCombo };
+
+  Kind kind = Kind::kWhip;
+  int points = 0;      // what this award is worth on its own
+  int amount = 0;      // whip/spin: degrees swung so far. flip: whole rotations
+  int multiplier = 1;  // the multiplier in force (kBank and kCombo only)
+  bool backwards = false;  // a backflip, or a whip to the rider's right
 };
 
 /**
@@ -122,6 +141,24 @@ class Bike {
 
   float topSpeed() const { return topSpeed_; }
 
+  // --- Milestone 4: tricks and scoring -------------------------------------
+  /** Earned in the air, not yet banked. A crash throws these away. */
+  int pendingPoints() const { return pendingPoints_; }
+  /** Banked session score. Never goes down, not even after a crash. */
+  int score() const { return score_; }
+  /** Clean landings chain it: 1x on the first, capped at tricks::kMaxMultiplier. */
+  int comboMultiplier() const { return comboMultiplier_; }
+  int bestCombo() const { return bestCombo_; }
+  /** Biggest single payout of the session: pending points times the multiplier. */
+  int bestTrick() const { return bestTrick_; }
+  /** Seconds left before the combo lapses. 0 when nothing is chained. */
+  float comboTimeLeft() const { return comboTimer_; }
+
+  /** Awards raised since the last clearAwards(), oldest first. */
+  int awardCount() const { return awardCount_; }
+  const TrickAward& award(int index) const { return awards_[index]; }
+  void clearAwards() { awardCount_ = 0; }
+
   const WheelState& wheel(int index) const { return wheels_[index]; }
   /** 0 = rear, 1 = front. Chassis space, already includes suspension travel. */
   glm::vec3 wheelAxleLocal(int index) const;
@@ -132,12 +169,25 @@ class Bike {
  private:
   enum class RideState { kRiding, kTumbling };
 
-  void updateSuspension();
+  void updateSuspension(float dt);
   void updateOrientation(const BikeInput& input, float dt);
   /** Runs the landing rule against the state at the moment of touchdown. */
   bool judgeTouchdown(const glm::vec3& surfaceNormal, bool hadContact, float impactSpeed);
   void beginTumble();
   void stepTumble(float dt);
+
+  // --- Tricks ---------------------------------------------------------------
+  /** Clears the rotation counters as the wheels leave the ground. */
+  void beginAirTracking();
+  /** Adds this step's chassis rotation to the trick counters. */
+  void accumulateAirRotation(float dt);
+  /** Turns whole rotations and whole whip steps into awards and pending points. */
+  void raiseCompletedTricks();
+  /** Clean landing: pending points are paid out at the current multiplier. */
+  void bankPending();
+  /** Crash: pending points are lost and the combo chain breaks. */
+  void discardPending();
+  void pushAward(const TrickAward& award);
 
   glm::vec3 position_{0.0f};
   glm::vec3 velocity_{0.0f};
@@ -172,8 +222,36 @@ class Bike {
 
   float suspensionPitchTorque_ = 0.0f;
 
+  // --- Trick tracking -------------------------------------------------------
+  // Signed radians turned about each chassis axis since the wheels left the
+  // ground, plus how much of that has already been paid for. Nothing here is
+  // driven by the input: the rotations are the real thing, so letting go of an
+  // axis half way through a rotation earns half a trick.
+  float airPitchRot_ = 0.0f;  // about the chassis lateral axis: flips
+  float airRollRot_ = 0.0f;   // about the chassis forward axis: whips
+  float airYawRot_ = 0.0f;    // about world up: flat spins
+  int airWhipSteps_ = 0;
+  int airFlipCount_ = 0;
+  int airSpinCount_ = 0;
+
+  int pendingPoints_ = 0;
+  int score_ = 0;
+  int bestTrick_ = 0;
+  int bestCombo_ = 1;
+  int comboMultiplier_ = 1;
+  float comboTimer_ = 0.0f;
+
+  TrickAward awards_[tricks::kMaxPopups];
+  int awardCount_ = 0;
+
   glm::vec3 groundNormal_{0.0f, 1.0f, 0.0f};
   WheelState wheels_[2];
+
+  // Last frame's ray distance per wheel, so the damper can be run off the real
+  // suspension travel rate instead of the chassis' world velocity. `valid` is
+  // false while the wheel hangs in the air, so a fresh contact starts at rest.
+  float wheelPrevDistance_[2] = {0.0f, 0.0f};
+  bool wheelRayValid_[2] = {false, false};
 };
 
 }  // namespace trails

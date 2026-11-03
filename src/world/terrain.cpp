@@ -14,6 +14,52 @@ using math::lerp;
 using math::smoothstep;
 using math::valueNoise;
 
+/**
+ * How much of the sculpted table-top applies at (x, z): 1 on the deck, falling
+ * smoothly to 0 across the blend, so the feature has no seam to ride into.
+ */
+float jumpBlend(float x, float z) {
+  if (z <= park::kJumpStartZ || z >= park::kJumpEndZ) return 0.0f;
+  const float dx = std::abs(x - park::kJumpX);
+  if (dx >= park::kJumpHalfWidth + park::kJumpFadeX) return 0.0f;
+  return 1.0f - smoothstep(park::kJumpHalfWidth,
+                           park::kJumpHalfWidth + park::kJumpFadeX, dx);
+}
+
+/**
+ * The Milestone 4 test table-top, as a lift added on top of the hill.
+ *
+ * Working in lift rather than absolute height matters: the bike arrives already
+ * pointed 13 deg down the fall line, so the angle it leaves at is the hill's own
+ * grade *plus* whatever the kicker stacks on top, and the landing ramp only has
+ * to mirror that sum.
+ *
+ * The profile is smooth at both ends - the kicker starts flat and steepens, the
+ * landing ramp is steepest where the bike arrives and flattens back into grade.
+ * The one deliberate corner in the whole shape is the lip, where the slope drops
+ * from the kicker's angle straight to flat: that is exactly where the wheel stops
+ * being able to follow the ground and becomes a projectile.
+ */
+float jumpLift(float x, float z) {
+  const float weight = jumpBlend(x, z);
+  if (weight <= 0.0f) return 0.0f;
+
+  const float s = z - park::kJumpStartZ;
+  float lift;
+  if (s < park::kJumpRampLen) {
+    const float u = s / park::kJumpRampLen;
+    lift = park::kJumpHeight * u * u;  // gentle at the foot, steepest at the lip
+  } else if (s < park::kJumpRampLen + park::kJumpTableLen) {
+    lift = park::kJumpHeight;  // the deck the slower flight lands on
+  } else {
+    const float u =
+        (s - park::kJumpRampLen - park::kJumpTableLen) / park::kJumpLandLen;
+    const float w = 1.0f - u;
+    lift = park::kJumpHeight * w * w;  // landing ramp, easing back out to grade
+  }
+  return lift * weight;
+}
+
 /** Shape of the hillside before the flat trailhead staging area is blended in. */
 float rawHeight(float x, float z) {
   const float t = clamp01((z + park::kLength * 0.5f) / park::kLength);  // 0 = top
@@ -36,6 +82,8 @@ float rawHeight(float x, float z) {
   // the small bumps.
   h += fbm(x * 0.0040f, z * 0.0040f, 2) * 30.0f;                 // ~250 m / ~123 m
   h += fbm(x * 0.0060f + 31.7f, z * 0.0060f + 12.4f, 1) * 5.0f;  // ~167 m
+
+  h += jumpLift(x, z);  // Milestone 4: the one test table-top
 
   return h;
 }
@@ -119,6 +167,7 @@ void buildMesh(MeshData& out) {
   const glm::vec3 dryGrass = math::hexToLinear(0x6f7350);
   const glm::vec3 dirt = math::hexToLinear(0x7b6a53);
   const glm::vec3 rock = math::hexToLinear(0x8b8779);
+  const glm::vec3 packed = math::hexToLinear(0x8a7458);  // built-up jump surface
 
   out.clear();
   out.vertices.resize(static_cast<size_t>(nxv) * static_cast<size_t>(nzv));
@@ -140,6 +189,10 @@ void buildMesh(MeshData& out) {
       glm::vec3 c = glm::mix(grass, dryGrass, patch * 0.8f);
       c = glm::mix(c, dirt, smoothstep(0.18f, 0.62f, slope));
       c = glm::mix(c, rock, smoothstep(0.6f, 0.9f, slope) * 0.7f);
+
+      // Sculpted features are packed dirt, not hillside: without this the jump
+      // reads as just another lump in the grass and there is nothing to aim at.
+      c = glm::mix(c, packed, jumpBlend(x, z) * 0.8f);
 
       out.vertices[static_cast<size_t>(iz) * nxv + ix] = {glm::vec3(x, height(x, z), z), c};
     }

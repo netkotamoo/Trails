@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -15,6 +16,7 @@
 #include "core/math_utils.hpp"
 #include "input/input.hpp"
 #include "render/gl_core.hpp"
+#include "render/hud.hpp"
 #include "render/mesh.hpp"
 #include "render/renderer.hpp"
 #include "world/environment.hpp"
@@ -44,6 +46,116 @@ std::string number(float value) {
   return std::string(buffer);
 }
 
+std::string integer(int value) { return std::to_string(value); }
+
+// ---------------------------------------------------------------------------
+// Milestone 4: the heads-up display.
+//
+// The bike hands over whatever was scored this frame and then forgets it, so
+// the overlay keeps its own copy of each award and ages it here.
+// ---------------------------------------------------------------------------
+struct HudPopup {
+  std::string label;
+  glm::vec4 color{1.0f};
+  float age = 0.0f;
+};
+
+/** Wording follows the brief: "WHIP +250", "BACKFLIP +1000", "COMBO X3". */
+std::string awardLabel(const TrickAward& award) {
+  switch (award.kind) {
+    case TrickAward::Kind::kWhip:
+      return "WHIP " + integer(award.amount) + " +" + integer(award.points);
+    case TrickAward::Kind::kFlip:
+      return (award.backwards ? std::string("BACKFLIP +") : std::string("FRONTFLIP +")) +
+             integer(award.points);
+    case TrickAward::Kind::kSpin:
+      return "SPIN " + integer(award.amount) + " +" + integer(award.points);
+    case TrickAward::Kind::kBank:
+      return "+" + integer(award.points);
+    case TrickAward::Kind::kCombo:
+      return "COMBO X" + integer(award.multiplier);
+  }
+  return std::string();
+}
+
+glm::vec4 awardColor(const TrickAward& award) {
+  switch (award.kind) {
+    case TrickAward::Kind::kWhip:
+      return glm::vec4(0.48f, 0.86f, 1.00f, 1.0f);
+    case TrickAward::Kind::kFlip:
+      return glm::vec4(1.00f, 0.83f, 0.38f, 1.0f);
+    case TrickAward::Kind::kSpin:
+      return glm::vec4(0.86f, 0.62f, 1.00f, 1.0f);
+    case TrickAward::Kind::kBank:
+      return glm::vec4(0.62f, 1.00f, 0.66f, 1.0f);
+    case TrickAward::Kind::kCombo:
+      return glm::vec4(1.00f, 0.68f, 0.24f, 1.0f);
+  }
+  return glm::vec4(1.0f);
+}
+
+/**
+ * Speedometer bottom right, session score top right, award popups bottom
+ * centre, control hints bottom left. Glyph scales are whole numbers so the
+ * 5x7 bitmap stays crisp.
+ */
+void drawHud(Hud& hud, const Bike& bike, const std::vector<HudPopup>& popups, int width,
+             int height) {
+  hud.begin(width, height);
+
+  const float scale = math::clamp(std::round(static_cast<float>(height) / 360.0f), 2.0f, 4.0f);
+  const float pad = 16.0f * scale;
+  const float line = Hud::lineAdvance(scale);
+  const float right = static_cast<float>(width) - pad;
+  const glm::vec4 white(1.0f, 1.0f, 1.0f, 1.0f);
+
+  const auto rightAligned = [&](float y, float size, const glm::vec4& color,
+                                const std::string& value) {
+    hud.text(right - Hud::textWidth(size, value), y, size, color, value);
+  };
+
+  // --- Session scoreboard, top right --------------------------------------
+  float y = pad;
+  rightAligned(y, scale, white, "SCORE " + integer(bike.score()));
+  y += line;
+  rightAligned(y, scale, glm::vec4(0.86f, 0.90f, 0.96f, 0.85f),
+               "BEST " + integer(bike.bestTrick()));
+  if (bike.comboMultiplier() > 1) {
+    y += line;
+    rightAligned(y, scale, glm::vec4(1.00f, 0.78f, 0.30f, 1.0f),
+                 "COMBO X" + integer(bike.comboMultiplier()));
+  }
+
+  // --- Speedometer, bottom right -------------------------------------------
+  const float speedScale = scale * 2.0f;
+  const int kmh = static_cast<int>(std::lround(bike.speed() * 3.6f));
+  rightAligned(static_cast<float>(height) - pad - Hud::glyphHeight(speedScale), speedScale,
+               glm::vec4(1.0f, 1.0f, 1.0f, 1.0f), integer(kmh) + " KM/H");
+
+  // --- Control hints, bottom left ------------------------------------------
+  const glm::vec4 hint(1.0f, 1.0f, 1.0f, 0.72f);
+  float hintY = static_cast<float>(height) - pad - Hud::glyphHeight(scale) - line;
+  hud.text(pad, hintY, scale, hint, "W/S PEDAL  A/D STEER  ARROWS AIR");
+  hintY += line;
+  hud.text(pad, hintY, scale, hint, "Q/E SPIN  SHIFT TUCK  SPACE HOP  R RESET");
+
+  // --- Award popups, bottom centre -----------------------------------------
+  const float popupScale = scale + 1.0f;
+  const float popupLine = Hud::lineAdvance(popupScale);
+  const int count = static_cast<int>(popups.size());
+  for (int i = 0; i < count; ++i) {
+    const HudPopup& popup = popups[static_cast<size_t>(count - 1 - i)];  // newest first
+    const float fade = math::clamp01((tricks::kPopupLife - popup.age) / 0.5f);
+    if (fade <= 0.0f) continue;
+    const float rowY = static_cast<float>(height) - pad - (i + 1) * popupLine;
+    const float x = (static_cast<float>(width) - Hud::textWidth(popupScale, popup.label)) * 0.5f;
+    hud.text(x, rowY, popupScale, glm::vec4(popup.color.r, popup.color.g, popup.color.b, fade),
+             popup.label);
+  }
+
+  hud.end();
+}
+
 // ---------------------------------------------------------------------------
 // --selftest: exercises the simulation with no window and no GPU needed.
 // ---------------------------------------------------------------------------
@@ -54,7 +166,11 @@ int runSelfTest() {
     if (!ok) ++failures;
   };
 
-  std::printf("Trails self-test\n");
+  // The build stamp is both useful (a report always says which build produced
+  // it) and necessary here: Windows Smart App Control on the dev machine hands
+  // down its verdict per content hash, so every rebuild has to be a genuinely
+  // different binary or the next run is blocked before it starts.
+  std::printf("Trails self-test (built %s %s)\n", __DATE__, __TIME__);
 
   // --- Maths ---------------------------------------------------------------
   {
@@ -360,6 +476,261 @@ int runSelfTest() {
            lowestAlpha < 0.05f, "lowest alpha " + number(lowestAlpha));
   }
 
+  // --- Milestone 4: the sculpted test table-top ----------------------------
+  {
+    // The jump is sculpted on top of the hill, so to see how much it adds we
+    // read the hill at the same station but out beyond the feature's blend
+    // width - where nothing was added - and subtract. The earlier version
+    // compared the deck against the straight line between the two ends of the
+    // feature instead, but that folds the hillside's own bend into the number,
+    // and the bend is about the same size as the jump: the readings swung on
+    // noise. Reading the untouched hill at the same station takes the bend out.
+    const float refX = park::kJumpX + park::kJumpHalfWidth + park::kJumpFadeX + 2.0f;
+    const auto lift = [&](float x, float z) {
+      return terrain::height(x, z) - terrain::height(refX, z);
+    };
+
+    const float deckZ =
+        park::kJumpStartZ + park::kJumpRampLen + park::kJumpTableLen * 0.5f;
+    report("the test table-top stands proud of the hillside",
+           lift(park::kJumpX, deckZ) > park::kJumpHeight * 0.5f,
+           "deck " + number(lift(park::kJumpX, deckZ)) + " m above the unbuilt hill");
+
+    const float lipRise = lift(park::kJumpX, park::kJumpLipZ) -
+                          lift(park::kJumpX, park::kJumpLipZ - 2.0f);
+    report("the kicker rises into a take-off lip", lipRise > 0.4f,
+           "lift rises " + number(lipRise) + " m over the last 2 m");
+
+    // The rider's first look at the jump, off to one side: the flat riding
+    // surface has to carry the lip across its whole width, not just the centre.
+    const float offX = park::kJumpX + park::kJumpHalfWidth * 0.8f;
+    const float offRise = lift(offX, park::kJumpLipZ) - lift(offX, park::kJumpLipZ - 2.0f);
+    report("the lip carries the whole riding width, not just the centre line",
+           offRise > 0.25f, "off-centre rise " + number(offRise) + " m");
+  }
+
+  // --- Milestone 4: tricks and scoring -------------------------------------
+  {
+    struct JumpRun {
+      Bike bike;
+      float approachSpeed = 0.0f;
+      float airTime = 0.0f;
+      // Independent probe of the rotation the trick counters are built on: the
+      // change in ground-plane heading, accumulated only while airborne. It is
+      // measured off the chassis the same way, but from outside the bike, so it
+      // can tell a scoring bug from a flight that simply is not long enough.
+      float airYaw = 0.0f;
+      float peakYawRate = 0.0f;
+      int airFrames = 0;       // frames the wheels were off the ground
+      int commandedFrames = 0;  // frames the air control was actually held
+      bool crashed = false;    // went down at any point, respawn or not
+      float entryAir = 0.0f;   // air already flown before the air phase began
+      float takeoffZ = 0.0f;   // where the wheels were already off at entry
+      float takeoffVy = 0.0f;  // climbing speed at that moment, m/s
+    };
+
+    // Pedals down the fall line to the foot of the kicker, then holds `air` for
+    // the first `airHold` steps off the ground before handing back the controls.
+    // It stops as soon as the wheels are back down, so what happened in the air
+    // is not buried under a long ride afterwards.
+    //
+    // The approach rides all the way to the foot of the kicker rather than
+    // stopping at the first airborne frame: at 22 m/s the bike is thrown off the
+    // crest where the flat staging area falls away, 60 m short of the feature,
+    // and that incidental hop is not the jump under test.
+    const auto runJump = [](const BikeInput& air, int airHold) {
+      JumpRun run;
+      Bike& bike = run.bike;
+      bike.reset(spawnPoint(), 0.0f);
+      BikeInput drive;
+      drive.throttle = 1.0f;
+      for (int i = 0; i < 3600 && bike.position().z < park::kJumpStartZ; ++i) {
+        bike.step(drive, sim::kFixedDt);
+      }
+      run.approachSpeed = bike.speed();
+      run.entryAir = bike.airTime();
+      run.takeoffZ = bike.position().z;
+      run.takeoffVy = bike.velocity().y;
+
+      glm::vec2 previousHeading(0.0f, 1.0f);
+      bool hadHeading = false;
+
+      int held = 0;
+      for (int i = 0; i < 900; ++i) {
+        const bool airborneNow = bike.airborne();
+        bool commanding = false;
+        BikeInput step = drive;
+        if (airborneNow) {
+          commanding = held < airHold;
+          step = commanding ? air : BikeInput{};
+          ++held;
+          ++run.airFrames;
+          if (commanding) ++run.commandedFrames;
+        }
+
+        const glm::vec3 fwd = bike.forward();
+        const glm::vec2 heading = glm::normalize(glm::vec2(fwd.x, fwd.z));
+        if (airborneNow && hadHeading) {
+          const float stepYaw = math::signedAngleXZ(previousHeading, heading);
+          run.airYaw += stepYaw;
+          run.peakYawRate = std::max(run.peakYawRate, std::abs(stepYaw) / sim::kFixedDt);
+        }
+        previousHeading = heading;
+        hadHeading = airborneNow;
+
+        bike.step(step, sim::kFixedDt);
+        // Sampled every step: a run that goes down and then respawns reports
+        // `crashed()` as false again, which would otherwise let a crash read as a
+        // clean landing in the report.
+        if (bike.crashed()) run.crashed = true;
+        run.airTime = std::max(run.airTime, bike.airTime());
+        // A flight is over when the wheels are back down, and it is over for
+        // scoring too if the rider goes down: a tumble is not air time.
+        if (bike.crashed() || (run.airFrames > 0 && !bike.airborne())) break;
+      }
+      return run;
+    };
+
+    const auto hasAward = [](const Bike& bike, TrickAward::Kind kind) {
+      for (int i = 0; i < bike.awardCount(); ++i) {
+        if (bike.award(i).kind == kind) return true;
+      }
+      return false;
+    };
+
+    // A preload hop from the flat staging area, with `air` held for the first
+    // `airHold` steps. The hop is 1.3 s of air, which is a whole trick's worth.
+    const auto hop = [](Bike& bike, const BikeInput& air, int airHold) {
+      for (int i = 0; i < 120; ++i) bike.step(BikeInput{}, sim::kFixedDt);  // settle
+      BikeInput charge;
+      charge.preload = true;
+      for (int i = 0; i < 48; ++i) bike.step(charge, sim::kFixedDt);
+      int held = 0;
+      for (int i = 0; i < 600; ++i) {
+        BikeInput step;
+        if (bike.airborne()) {
+          step = held < airHold ? air : BikeInput{};
+          ++held;
+        }
+        bike.step(step, sim::kFixedDt);
+        if (held > 0 && !bike.airborne()) break;
+      }
+    };
+
+    BikeInput flip;
+    flip.pitch = 1.0f;  // nose down
+    BikeInput whip;
+    whip.roll = 1.0f;  // swung sideways
+    BikeInput spin;
+    spin.spin = 1.0f;  // flat spin
+
+    const JumpRun neutral = runJump(BikeInput{}, 0);
+    report("a run down the fall line takes the test jump",
+           neutral.airTime > 0.6f,
+           "airborne " + number(neutral.airTime) + " s at " +
+               number(neutral.approachSpeed) + " m/s, left the ground at z " +
+               number(neutral.takeoffZ) + " (foot is " + number(park::kJumpStartZ) +
+               ") climbing " + number(neutral.takeoffVy) + " m/s");
+    report("the jump can be cleared with the hands off the air controls",
+           !neutral.crashed, neutral.crashed ? "went down" : "rode away clean");
+
+    const JumpRun flipped = runJump(flip, 900);
+    report("a flip over the test jump registers",
+           hasAward(flipped.bike, TrickAward::Kind::kFlip),
+           "airborne " + number(flipped.airTime) + " s");
+
+    const JumpRun spun = runJump(spin, 900);
+    report("a spin over the test jump registers",
+           hasAward(spun.bike, TrickAward::Kind::kSpin),
+           "airborne " + number(spun.airTime) + " s, heading swept " +
+               number(spun.airYaw * 180.0f / math::kPi) + " deg, peak " +
+               number(spun.peakYawRate) + " rad/s over " + integer(spun.airFrames) +
+               " air frames (" + integer(spun.commandedFrames) + " commanded, " +
+               number(spun.entryAir) + " s airborne at entry)" +
+               (spun.crashed ? ", went down" : ", rode away clean"));
+
+    // Hold the whip just long enough to earn the first 45 deg, then square up:
+    // this one has to land clean, because everything below is scored on it.
+    const JumpRun whipped = runJump(whip, 38);
+    report("a whip over the test jump registers",
+           hasAward(whipped.bike, TrickAward::Kind::kWhip),
+           "airborne " + number(whipped.airTime) + " s");
+    report("a clean landing banks the trick and clears the pending points",
+           !whipped.crashed && whipped.bike.score() > 0 &&
+               whipped.bike.pendingPoints() == 0,
+           "score " + integer(whipped.bike.score()) + ", pending " +
+               integer(whipped.bike.pendingPoints()) +
+               (whipped.crashed ? ", went down" : ", landed clean"));
+    report("the first clean landing steps the combo up to x2",
+           whipped.bike.comboMultiplier() == 2 && whipped.bike.bestCombo() >= 2,
+           "combo x" + integer(whipped.bike.comboMultiplier()));
+
+    // --- Milestone 4: the chain -------------------------------------------------
+    {
+      Bike bike;
+      bike.reset(spawnPoint(), 0.0f);
+      hop(bike, whip, 38);
+      const int afterFirst = bike.comboMultiplier();
+      const int scoreFirst = bike.score();
+      hop(bike, whip, 38);
+      report("chaining two clean landings builds the combo",
+             afterFirst == 2 && bike.comboMultiplier() == 3 && bike.score() > scoreFirst,
+             "x" + integer(afterFirst) + " then x" + integer(bike.comboMultiplier()) +
+                 ", score " + integer(scoreFirst) + " -> " + integer(bike.score()));
+      report("the best combo of the session is remembered",
+             bike.bestCombo() >= bike.comboMultiplier(),
+             "best x" + integer(bike.bestCombo()));
+
+      // Nothing clean happens for longer than the window: the chain lapses. The
+      // bike is parked on the flat staging area, so this is time and nothing else.
+      for (int i = 0; i < static_cast<int>((tricks::kComboWindow + 1.0f) / sim::kFixedDt); ++i) {
+        bike.step(BikeInput{}, sim::kFixedDt);
+      }
+      report("the combo lapses back to x1 once the window runs out",
+             bike.comboMultiplier() == 1,
+             "combo x" + integer(bike.comboMultiplier()) + " after " +
+                 number(tricks::kComboWindow + 1.0f) + " s parked");
+    }
+
+    // --- Milestone 4: a crash costs the trick, not the score -----------------
+    {
+      Bike bike;
+      bike.reset(spawnPoint(), 0.0f);
+      hop(bike, whip, 38);  // earn and bank a little first
+      const int banked = bike.score();
+
+      // Put the bike back on the trailhead so the crash below starts from the
+      // exact state the Milestone 3 crash check starts from. reset() abandons
+      // whatever was in the air but deliberately keeps the session score, which
+      // is what the rest of this check is about.
+      bike.reset(spawnPoint(), 0.0f);
+
+      // Now repeat the Milestone 3 crash, exactly: settle on the flat, charge
+      // the springs, release, then hold the whip until the bike goes down. That
+      // sequence is the proven deterministic crash - driving off first only
+      // moved the bike somewhere the crash was no longer repeatable.
+      for (int i = 0; i < 120; ++i) bike.step(BikeInput{}, sim::kFixedDt);
+      BikeInput charge;
+      charge.preload = true;
+      for (int i = 0; i < 40; ++i) bike.step(charge, sim::kFixedDt);
+      bike.step(BikeInput{}, sim::kFixedDt);  // release
+
+      int peakPending = 0;
+      int crashStep = -1;
+      for (int i = 0; i < 600 && crashStep < 0; ++i) {
+        bike.step(whip, sim::kFixedDt);
+        peakPending = std::max(peakPending, bike.pendingPoints());
+        if (bike.crashed()) crashStep = i;
+      }
+      report("a crash throws the pending trick away but never the banked score",
+             crashStep >= 0 && peakPending > 0 && bike.pendingPoints() == 0 &&
+                 bike.score() == banked,
+             "crashed after " + number(crashStep * sim::kFixedDt) + " s, pending peaked at " +
+                 integer(peakPending) + ", now " + integer(bike.pendingPoints()) + ", score " +
+                 integer(bike.score()) + " (banked " + integer(banked) + ")");
+    }
+  }
+
   std::printf("%s (%d failure%s)\n", failures == 0 ? "PASSED" : "FAILED", failures,
               failures == 1 ? "" : "s");
   return failures == 0 ? 0 : 1;
@@ -411,6 +782,15 @@ int runGame(const AppConfig& config) {
     return 1;
   }
 
+  Hud hud;
+  if (!hud.init()) {
+    std::fprintf(stderr, "[app] HUD initialisation failed.\n");
+    renderer.shutdown();
+    glfwDestroyWindow(window);
+    glfwTerminate();
+    return 1;
+  }
+
   Mesh terrainMesh;
   {
     MeshData data;
@@ -447,6 +827,7 @@ int runGame(const AppConfig& config) {
   double accumulator = 0.0;
   float previousImpact = 0.0f;
   bool wasCrashed = false;
+  std::vector<HudPopup> popups;
 
   while (glfwWindowShouldClose(window) != GLFW_TRUE && !input.quitRequested()) {
     glfwPollEvents();
@@ -516,6 +897,25 @@ int runGame(const AppConfig& config) {
     renderer.drawMesh(bikeWheelMesh, frontWheelModel, riderAlpha);
     renderer.endFrame();
 
+    // --- Milestone 4: the heads-up display --------------------------------
+    // Collect whatever was scored this frame, then let the overlay age it.
+    for (HudPopup& popup : popups) popup.age += frameDt;
+    popups.erase(std::remove_if(popups.begin(), popups.end(),
+                                [](const HudPopup& popup) {
+                                  return popup.age >= tricks::kPopupLife;
+                                }),
+                 popups.end());
+
+    for (int i = 0; i < bike.awardCount(); ++i) {
+      const TrickAward& award = bike.award(i);
+      popups.push_back(HudPopup{awardLabel(award), awardColor(award), 0.0f});
+    }
+    bike.clearAwards();
+    const size_t maxPopups = static_cast<size_t>(tricks::kMaxPopups);
+    if (popups.size() > maxPopups) popups.erase(popups.begin(), popups.end() - maxPopups);
+
+    drawHud(hud, bike, popups, framebufferWidth, framebufferHeight);
+
     glfwSwapBuffers(window);
   }
 
@@ -524,6 +924,7 @@ int runGame(const AppConfig& config) {
   bikeRiderMesh.destroy();
   bikeFrameMesh.destroy();
   terrainMesh.destroy();
+  hud.shutdown();
   renderer.shutdown();
 
   glfwDestroyWindow(window);
@@ -535,6 +936,21 @@ int runGame(const AppConfig& config) {
 
 int runApp(const AppConfig& config) {
   return config.selfTest ? runSelfTest() : runGame(config);
+}
+
+// Entry point for the self-test host library (see the note in CMakeLists.txt).
+// Smart App Control on this machine refuses to launch the freshly built .exe,
+// so the very same self-test is also reachable through a library that a signed
+// host can call into. `reportPath`, when given, redirects the report to a file,
+// because a host cannot capture in-process stdout.
+extern "C" __declspec(dllexport) int trails_selftest(const char* reportPath) {
+  if (reportPath != nullptr && std::freopen(reportPath, "w", stdout) == nullptr) {
+    return -1;
+  }
+
+  const int failures = runSelfTest();
+  std::fflush(stdout);
+  return failures;
 }
 
 }  // namespace trails

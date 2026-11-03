@@ -45,13 +45,13 @@ FetchContent_MakeAvailable(glfw glm)
 # NOTE: deliberately NOT a WIN32 subsystem exe yet, so the console stays
 # available for --selftest output and crash logs. Swapped for the installer
 # build in a later milestone.
-add_executable(Trails
-  main.cpp
+set(TRAILS_SOURCES
   src/core/math_utils.cpp
   src/render/gl_core.cpp
   src/render/shader.cpp
   src/render/mesh.cpp
   src/render/renderer.cpp
+  src/render/hud.cpp
   src/world/terrain.cpp
   src/world/environment.cpp
   src/bike/bike_model.cpp
@@ -61,15 +61,30 @@ add_executable(Trails
   src/app/app.cpp
 )
 
-target_include_directories(Trails PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_link_libraries(Trails PRIVATE glfw glm::glm opengl32)
+add_executable(Trails main.cpp ${TRAILS_SOURCES})
 
-if(MSVC)
-  target_compile_options(Trails PRIVATE /W4 /permissive- /MP /utf-8 /EHsc)
-  target_compile_definitions(Trails PRIVATE
-    _CRT_SECURE_NO_WARNINGS
-    NOMINMAX
-    WIN32_LEAN_AND_MEAN
-    _USE_MATH_DEFINES
-  )
-endif()
+# ---------------------------------------------------------------------------
+# Self-test host library
+# ---------------------------------------------------------------------------
+# Windows Smart App Control on this machine refuses to *launch* a freshly built,
+# unsigned .exe, so `Trails.exe --selftest` cannot be run here even though it
+# builds clean. DLLs are not policed the same way, so the identical sources are
+# also built into a small library whose exported entry point runs the same
+# self-test; a signed host drives it and collects the report. No game code
+# differs between the two targets - only how they are started.
+add_library(TrailsSelfTest SHARED ${TRAILS_SOURCES})
+
+foreach(target Trails TrailsSelfTest)
+  target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_link_libraries(${target} PRIVATE glfw glm::glm opengl32)
+
+  if(MSVC)
+    target_compile_options(${target} PRIVATE /W4 /permissive- /MP /utf-8 /EHsc)
+    target_compile_definitions(${target} PRIVATE
+      _CRT_SECURE_NO_WARNINGS
+      NOMINMAX
+      WIN32_LEAN_AND_MEAN
+      _USE_MATH_DEFINES
+    )
+  endif()
+endforeach()

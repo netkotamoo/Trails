@@ -10,12 +10,46 @@ namespace trails {
 namespace park {
 inline constexpr float kWidth      = 320.0f;  // extent across the hill (m)
 inline constexpr float kLength     = 420.0f;  // extent down the hill (m)
-inline constexpr int   kGridX      = 128;     // low-poly grid segments
-inline constexpr int   kGridZ      = 168;
+inline constexpr int   kGridX      = 192;     // low-poly grid segments (M4: finer, so
+inline constexpr int   kGridZ      = 256;     // the sculpted jump has readable edges)
 inline constexpr float kTotalDrop  = 62.0f;   // vertical drop trailhead -> finish
 
 inline constexpr float kTrailheadZ = -kLength * 0.5f;  // start (top of the hill)
 inline constexpr float kFinishZ    =  kLength * 0.5f;  // bottom of the hill
+
+// --- Milestone 4: the one test table-top jump --------------------------------
+// A single representative table-top, sculpted into the height field on the fall
+// line. What matters is the angle the bike leaves at, and that angle is the sum
+// of the hill's own grade (about 12 deg down where the kicker sits) and the
+// slope the kicker stacks on top of it. The run-up from the trailhead puts the
+// bike on the lip at roughly 27 m/s, and the geometry is shaped around that
+// speed:
+//
+//   * The kicker is a quadratic, so its curvature is a constant 2H/L^2 - here a
+//     radius of about 57 m. A wheel only stays in contact while the ground asks
+//     for less downward acceleration than gravity (critical radius v^2/g, about
+//     74 m at 27 m/s), so a shorter, tighter ramp would throw the bike off at
+//     the *foot* of the ramp on a weak, flat trajectory. At 16 m the wheels
+//     follow the ground all the way up and launch on the lip's own angle.
+//   * The lip is the one deliberate corner in the shape: slope drops from the
+//     kicker's angle straight to flat there, which is exactly where the wheel
+//     stops following the ground.
+//   * The deck (32 m) and the landing ramp (20 m) are sized so the flight off
+//     the lip lands on the downslope - touchdown is around 2.0 s of air and
+//     8 m/s of closing impact, which is the airtime the trick thresholds below
+//     are tuned against: a whole flip or spin fits with room to spare and a
+//     double does not, and the landing is judged clean rather than a slam.
+inline constexpr float kJumpX        = 0.0f;
+inline constexpr float kJumpStartZ   = -74.0f;  // foot of the kicker
+inline constexpr float kJumpRampLen  = 16.0f;   // quadratic kicker, up to the lip
+inline constexpr float kJumpTableLen = 32.0f;   // flat deck the flight sails over
+inline constexpr float kJumpLandLen  = 20.0f;   // landing ramp, back to grade
+inline constexpr float kJumpHeight   = 2.25f;   // deck height above grade (m)
+inline constexpr float kJumpHalfWidth = 6.0f;   // flat riding surface either side of x
+inline constexpr float kJumpFadeX    = 6.0f;    // blend out to the untouched hill
+inline constexpr float kJumpLipZ     = kJumpStartZ + kJumpRampLen;
+inline constexpr float kJumpLength   = kJumpRampLen + kJumpTableLen + kJumpLandLen;
+inline constexpr float kJumpEndZ     = kJumpStartZ + kJumpLength;
 }  // namespace park
 
 // --- Simulation -------------------------------------------------------------
@@ -71,11 +105,24 @@ inline constexpr float kGripHighSpeed = 4.5f;
 // Mid-air control. The player commands an angular *rate* per axis; the chassis
 // eases onto it, which is far easier to tune than modelling actual torque.
 // Chassis axes: +X is the rider's left, +Z is forward.
-inline constexpr float kAirPitchRate  = 5.2f;   // rad/s, nose down (+) / up (-)
-inline constexpr float kAirRollRate   = 4.2f;   // rad/s, whip / barrel roll
-inline constexpr float kAirYawRate    = 3.4f;   // rad/s, flat spin
+//
+// These rates were raised in Milestone 4 so that a whole rotation fits inside the
+// airtime the test jump hands out at speed (about 1.5 s, minus the ~0.15 s the
+// rate takes to reach full authority). One full flip, one full spin and a big
+// whip are all comfortably reachable; a double is not, which is what keeps the
+// risk and reward of the bigger tricks reserved for bigger features.
+inline constexpr float kAirPitchRate  = 6.0f;   // rad/s, nose down (+) / up (-)
+inline constexpr float kAirRollRate   = 4.6f;   // rad/s, whip / barrel roll
+// Tuned against the test jump. A flat spin keeps the wheels down, so unlike a
+// flip it lands on the first touchdown: the whole rotation has to fit inside the
+// ~1.1 s the jump hands out, and the rate eases on at 6.5/s, so the demand has
+// to be a good margin above 6.5 rad/s before a whole 360 fits. It stays under
+// the 7.5 rad/s residual-spin crash limit on purpose, so holding the spin to the
+// very end still lands instead of dumping the rider for rotating at the rate
+// they were told to rotate at.
+inline constexpr float kAirYawRate    = 7.2f;   // rad/s, flat spin
 inline constexpr float kAirControlRate = 6.5f;  // 1/s, how fast the rates are reached
-inline constexpr float kAirLevelRate  = 1.1f;   // 1/s, gentle self-levelling, hands off
+inline constexpr float kAirLevelRate  = 1.8f;   // 1/s, gentle self-levelling, hands off
 /** Mid-air demand ignored below this, so a settling axis does not auto-flip the bike. */
 inline constexpr float kAirPitchDeadzone = 0.25f;
 
@@ -120,6 +167,31 @@ inline constexpr float kRespawnDelay   = kTumbleDuration + kFadeDuration;
 inline constexpr float kTumbleSpin     = 6.4f;  // rad/s end-over-end
 inline constexpr float kTumbleYawSpin  = 1.7f;  // rad/s added twist
 }  // namespace bike
+
+// --- Milestone 4: tricks and scoring -----------------------------------------
+// Everything the player earns is measured off the chassis rotations the bike
+// actually made in the air, never off the key that was held, so a half-hearted
+// input earns a half-hearted trick.
+namespace tricks {
+/**
+ * Whips pay by the swing, in whole steps: 45 deg of swing is worth about 126
+ * points, 180 deg about 500. Measured off how far the chassis actually rolled.
+ */
+inline constexpr float kWhipStepDegrees  = 45.0f;
+inline constexpr float kWhipPointsPerDeg = 2.8f;
+/** A complete 360 of pitch, front or back. */
+inline constexpr int   kFlipPoints       = 1000;
+/** A complete 360 of yaw. */
+inline constexpr int   kSpinPoints       = 450;
+/** Clean landings chain the multiplier up: 1x, 2x, 3x ... capped here. */
+inline constexpr int   kMaxMultiplier    = 5;
+/** How long a combo survives without another clean landing that banks points. */
+inline constexpr float kComboWindow      = 5.0f;
+/** Award popups live this long on screen. */
+inline constexpr float kPopupLife        = 1.8f;
+/** At most this many popups are on screen, and this many can queue in one step. */
+inline constexpr int   kMaxPopups        = 8;
+}  // namespace tricks
 
 // --- Chase camera -----------------------------------------------------------
 namespace camera {
