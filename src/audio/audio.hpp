@@ -87,17 +87,28 @@ class AudioSynth {
   float lpMid_ = 0.1f;     // ~800 Hz
   float lpDull_ = 0.025f;  // ~200 Hz
   float lpAmbient_ = 0.06f;
-  float hpTire_ = 0.967f;  // ~250 Hz: keeps the tyre out of the mud
+  // Band edges for the bike itself. A recorded roll and a recorded chain put
+  // almost all of their energy above 4 kHz, so both are taken high, well clear
+  // of the wind - which is what stops the tyre reading as "more wind". The two
+  // high passes are written as "signal minus its low pass", so these are the
+  // coefficients of that low pass, not of the high pass they produce.
+  float hpTire_ = 0.28f;       // ~2.5 kHz, two poles
+  float hpChain_ = 0.28f;      // ~2.5 kHz, two poles
+  float lpTop_ = 0.82f;        // ~13 kHz
+  float lpBody_ = 0.02f;       // ~150 Hz: a little casing thump under the spray
+  float grainDecay_ = 0.986f;  // one knob strike fading out
+  float tickDecay_ = 0.997f;   // one freehub pawl engaging
 
   // Continuous layers.
   float windA_ = 0.0f, windB_ = 0.0f;    // left, two low-pass stages
   float windAR_ = 0.0f, windBR_ = 0.0f;  // right, decorrelated for width
   float gust_ = 0.0f;
   float gustVel_ = 0.0f;
-  float tirePrev_ = 0.0f, tireHp_ = 0.0f, tireLp_ = 0.0f;
-  float surface_ = 0.0f, surfaceVel_ = 0.0f;
-  float chainPrev_ = 0.0f, chainHp_ = 0.0f, chainLp_ = 0.0f;
+  float tireLoA_ = 0.0f, tireLoB_ = 0.0f, tireTop_ = 0.0f, tireBody_ = 0.0f;
+  float tireGrain_ = 0.0f, tireTimer_ = 0.0f;
+  float chainLoA_ = 0.0f, chainLoB_ = 0.0f, chainTop_ = 0.0f;
   float chainPhase_ = 0.0f, chainTick_ = 0.0f;
+  float chainLope_ = 0.0f, chainLopeVel_ = 0.0f;
   float ambA_ = 0.0f, ambB_ = 0.0f;
   float chirpTimer_ = 2.0f;
 

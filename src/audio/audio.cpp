@@ -33,7 +33,7 @@ constexpr float kPi = 3.14159265358979f;
 // Continuous-layer gains. Picked so a full-speed ride at the default volumes
 // is a comfortable mix rather than something that has to be dialled back.
 constexpr float kWindGain = 0.55f;
-constexpr float kTireGain = 0.22f;
+constexpr float kTireGain = 0.30f;
 constexpr float kChainGain = 0.16f;
 constexpr float kAmbientGain = 0.05f;
 constexpr float kChirpGain = 0.12f;
@@ -50,11 +50,6 @@ float lowPassCoefficient(float cutoffHz, float sampleRate) {
   return 1.0f - std::exp(-2.0f * kPi * cutoffHz / sampleRate);
 }
 
-/** One-pole high pass, y[n] = a*(y[n-1] + x[n] - x[n-1]). */
-float highPassCoefficient(float cutoffHz, float sampleRate) {
-  return std::clamp(1.0f - 2.0f * kPi * cutoffHz / sampleRate, 0.0f, 1.0f);
-}
-
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -69,14 +64,24 @@ void AudioSynth::prepare(double sampleRate) {
   lpMid_ = lowPassCoefficient(800.0f, sr);
   lpDull_ = lowPassCoefficient(200.0f, sr);
   lpAmbient_ = lowPassCoefficient(600.0f, sr);
-  hpTire_ = highPassCoefficient(250.0f, sr);
+
+  // The bike's own two bands. Both are taken high, well away from the wind.
+  hpTire_ = lowPassCoefficient(2500.0f, sr);
+  hpChain_ = lowPassCoefficient(2500.0f, sr);
+  lpTop_ = lowPassCoefficient(13000.0f, sr);
+  lpBody_ = lowPassCoefficient(150.0f, sr);
+
+  // Per-sample decays, from how long each one takes to fade out.
+  grainDecay_ = std::exp(-1.0f / (0.0015f * sr));  // one knob strike
+  tickDecay_ = std::exp(-1.0f / (0.0060f * sr));   // one pawl engaging
 
   windA_ = windB_ = windAR_ = windBR_ = 0.0f;
   gust_ = gustVel_ = 0.0f;
-  tirePrev_ = tireHp_ = tireLp_ = 0.0f;
-  surface_ = surfaceVel_ = 0.0f;
-  chainPrev_ = chainHp_ = chainLp_ = 0.0f;
+  tireLoA_ = tireLoB_ = tireTop_ = tireBody_ = 0.0f;
+  tireGrain_ = tireTimer_ = 0.0f;
+  chainLoA_ = chainLoB_ = chainTop_ = 0.0f;
   chainPhase_ = chainTick_ = 0.0f;
+  chainLope_ = chainLopeVel_ = 0.0f;
   ambA_ = ambB_ = 0.0f;
   chirpTimer_ = 2.0f;
   rng_ = 0x9e3779b9u;
@@ -241,6 +246,9 @@ void AudioSynth::render(float* out, int frames) {
   // the bike is still rolling even with the wheels off the ground.
   const float chainGain = kChainGain * std::pow(speed01, 1.05f);
   const float revPerSecond = state_.speed / (2.0f * kPi * kWheelRadius);
+  // The knob strike rate. A recording of a tyre on dirt peaks around 150-170
+  // strikes a second at speed, so that is where this tops out.
+  const float grainRate = 60.0f + 110.0f * speed01;
 
   float peak = 0.0f;
   double sumSquares = 0.0;
@@ -262,37 +270,64 @@ void AudioSynth::render(float* out, int frames) {
     const float windLeft = windB_ * windGain * gustMix;
     const float windRight = windBR_ * windGain * gustMix;
 
-    // Tyre: a broadband rustle of loose dirt being thrown off the tread. It is
-    // high passed so none of it sits down in the mud, and the surface is not
-    // uniform, so the roll ebbs and flows as the wheels cross loose patches. It
-    // is a slow random walk, never a fixed rate - a wheel over dirt does not
-    // ring at its own rotation rate, and a tone at wheel rate is exactly the
-    // throb this used to have.
-    surfaceVel_ += noise(rng_) * 0.6f * dt;
-    surfaceVel_ -= surface_ * 4.0f * dt;
-    surfaceVel_ *= 0.999f;
-    surface_ += surfaceVel_ * dt;
-    surface_ = std::clamp(surface_, -1.0f, 1.0f);
-    const float tireNoise = noise(rng_);
-    tireHp_ = hpTire_ * (tireHp_ + tireNoise - tirePrev_);
-    tirePrev_ = tireNoise;
-    tireLp_ += lpBright_ * (tireHp_ - tireLp_);
-    const float tire = tireLp_ * tireGain * (0.85f + 0.15f * surface_);
+    // Tyre: the tread knobs striking the dirt. A recording of a roll puts four
+    // fifths of its energy above 4 kHz, so the whole layer is high passed well
+    // clear of the wind - which is what stops it reading as "more wind". The
+    // strikes are irregular: each one fades in about a millisecond and a half
+    // and the gap to the next is jittered, so it bristles rather than ringing
+    // at a rate. A tone at a fixed rate was the old throb, and a smooth band
+    // down in the wind's range was the old mud.
+    tireTimer_ -= dt;
+    if (tireTimer_ <= 0.0f) {
+      tireGrain_ = 1.0f;
+      const float jitter = 0.6f + 0.9f * (0.5f + 0.5f * noise(rng_));
+      tireTimer_ = jitter / std::max(grainRate, 1.0f);
+    }
+    tireGrain_ *= grainDecay_;
 
-    // Drivetrain: a freehub ticking as each pawl picks up the drive, over a
-    // thin whirr of the chain running through the guide. It is tied to wheel
-    // speed, so it speeds up as you do and stops with the bike.
+    const float tireNoise = noise(rng_);
+    // Two poles of high pass, each written as "signal minus its low pass", so
+    // the two filter states are all it takes.
+    tireLoA_ += hpTire_ * (tireNoise - tireLoA_);
+    const float tireHpA = tireNoise - tireLoA_;
+    tireLoB_ += hpTire_ * (tireHpA - tireLoB_);
+    const float tireSpray = tireHpA - tireLoB_;
+    tireTop_ += lpTop_ * (tireSpray - tireTop_);
+    // A little casing thump underneath, so the roll has weight without going
+    // muddy again.
+    tireBody_ += lpBody_ * (tireNoise - tireBody_);
+
+    const float tire =
+        (tireTop_ * (0.18f + 0.82f * tireGrain_) + tireBody_ * 0.30f) * tireGain;
+
+    // Drivetrain: the freehub ticking as each pawl picks up the drive, over a
+    // thin whirr of the chain running through its guide. It is tied to wheel
+    // speed, so it speeds up as you do - and it keeps going with the wheels
+    // off the ground, which is the tell that the bike is still rolling.
     chainPhase_ += 2.0f * kPi * revPerSecond * kPawlsPerRevolution * dt;
     if (chainPhase_ >= 2.0f * kPi) {
       chainPhase_ -= 2.0f * kPi;
       chainTick_ = 1.0f;
     }
-    chainTick_ *= 0.9970f;
+    chainTick_ *= tickDecay_;
+
+    // The chain lopes at about two cycles a second, the way a pedal stroke
+    // does, so the whirr breathes instead of sitting flat.
+    chainLopeVel_ += noise(rng_) * 4.0f * dt;
+    chainLopeVel_ -= chainLope_ * 160.0f * dt;
+    chainLopeVel_ *= 0.999f;
+    chainLope_ += chainLopeVel_ * dt;
+    chainLope_ = std::clamp(chainLope_, -1.0f, 1.0f);
+
     const float chainNoise = noise(rng_);
-    chainHp_ = 0.92f * (chainHp_ + chainNoise - chainPrev_);
-    chainPrev_ = chainNoise;
-    chainLp_ += lpBright_ * (chainHp_ - chainLp_);
-    const float chain = chainLp_ * chainGain * (0.30f + 0.70f * chainTick_);
+    chainLoA_ += hpChain_ * (chainNoise - chainLoA_);
+    const float chainHpA = chainNoise - chainLoA_;
+    chainLoB_ += hpChain_ * (chainHpA - chainLoB_);
+    const float chainWhirr = chainHpA - chainLoB_;
+    chainTop_ += lpTop_ * (chainWhirr - chainTop_);
+
+    const float chain = chainTop_ * chainGain * (0.45f + 0.55f * chainTick_) *
+                        (0.75f + 0.25f * chainLope_);
 
     // Ambient bed: quiet, slow and dull. It should sit under everything.
     ambA_ += lpAmbient_ * (noise(rng_) - ambA_);
