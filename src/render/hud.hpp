@@ -27,6 +27,8 @@ class Hud {
   void begin(int width, int height);
   void text(float x, float y, float scale, const glm::vec4& color,
             const std::string& value, bool shadow = true);
+  /** A solid rectangle: menu panels, dimmers and the selection highlight. */
+  void rect(float x, float y, float width, float height, const glm::vec4& color);
   /** Draws the batch and restores the pipeline for the shadow/lit passes. */
   void end();
 
@@ -43,6 +45,9 @@ class Hud {
   };
 
   void pushGlyph(float x, float y, float scale, int glyph, const glm::vec4& color);
+  /** Screen-space quad with explicit atlas texture coordinates. */
+  void pushQuad(float x, float y, float width, float height, float u0, float v0,
+                float u1, float v1, const glm::vec4& color);
 
   Shader shader_;
   GLuint vao_ = 0;

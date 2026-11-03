@@ -74,6 +74,14 @@ static_assert(kGlyphCount == static_cast<int>(sizeof(kCharset) - 1),
               "kGlyphArt must stay in step with kCharset");
 static_assert(kGlyphCount <= kAtlasCols * kAtlasRows, "the atlas is too small");
 
+/**
+ * One atlas cell beyond the glyphs is filled solid. The menus need flat panels
+ * and a selection bar, and sampling a fully-white cell puts those quads through
+ * the same shader and the same draw call as the text - no second pipeline.
+ */
+constexpr int kSolidCell = kGlyphCount;
+static_assert(kSolidCell < kAtlasCols * kAtlasRows, "no room for the solid cell");
+
 /** Atlas slot for a character, folding lower case onto the capitals. -1 = blank. */
 int glyphIndex(char c) {
   if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
@@ -95,6 +103,15 @@ void buildAtlas(unsigned char* pixels) {
           pixels[(cellY + row) * kAtlasWidth + (cellX + col)] = 255;
         }
       }
+    }
+  }
+
+  // The solid cell, filled edge to edge including the padding the glyphs leave.
+  const int solidX = (kSolidCell % kAtlasCols) * kCell;
+  const int solidY = (kSolidCell / kAtlasCols) * kCell;
+  for (int row = 0; row < kCell; ++row) {
+    for (int col = 0; col < kCell; ++col) {
+      pixels[(solidY + row) * kAtlasWidth + (solidX + col)] = 255;
     }
   }
 }
@@ -197,19 +214,12 @@ float Hud::textWidth(float scale, const std::string& value) {
   return static_cast<float>(value.size()) * kGlyphAdvance * scale - scale;
 }
 
-void Hud::pushGlyph(float x, float y, float scale, int glyph, const glm::vec4& color) {
+void Hud::pushQuad(float x, float y, float width, float height, float u0, float v0,
+                   float u1, float v1, const glm::vec4& color) {
   const float left = (x / static_cast<float>(width_)) * 2.0f - 1.0f;
-  const float right = ((x + kGlyphWidth * scale) / static_cast<float>(width_)) * 2.0f - 1.0f;
+  const float right = ((x + width) / static_cast<float>(width_)) * 2.0f - 1.0f;
   const float top = 1.0f - (y / static_cast<float>(height_)) * 2.0f;
-  const float bottom =
-      1.0f - ((y + kGlyphHeight * scale) / static_cast<float>(height_)) * 2.0f;
-
-  const float cellX = static_cast<float>((glyph % kAtlasCols) * kCell);
-  const float cellY = static_cast<float>((glyph / kAtlasCols) * kCell);
-  const float u0 = cellX / kAtlasWidth;
-  const float u1 = (cellX + kGlyphWidth) / kAtlasWidth;
-  const float v0 = cellY / kAtlasHeight;
-  const float v1 = (cellY + kGlyphHeight) / kAtlasHeight;
+  const float bottom = 1.0f - ((y + height) / static_cast<float>(height_)) * 2.0f;
 
   const HudVertex a{{left, top}, {u0, v0}, color};
   const HudVertex b{{left, bottom}, {u0, v1}, color};
@@ -221,6 +231,26 @@ void Hud::pushGlyph(float x, float y, float scale, int glyph, const glm::vec4& c
   vertices_.push_back(a);
   vertices_.push_back(c);
   vertices_.push_back(d);
+}
+
+void Hud::pushGlyph(float x, float y, float scale, int glyph, const glm::vec4& color) {
+  const float cellX = static_cast<float>((glyph % kAtlasCols) * kCell);
+  const float cellY = static_cast<float>((glyph / kAtlasCols) * kCell);
+  pushQuad(x, y, kGlyphWidth * scale, kGlyphHeight * scale, cellX / kAtlasWidth,
+           cellY / kAtlasHeight, (cellX + kGlyphWidth) / kAtlasWidth,
+           (cellY + kGlyphHeight) / kAtlasHeight, color);
+}
+
+void Hud::rect(float x, float y, float width, float height, const glm::vec4& color) {
+  if (width <= 0.0f || height <= 0.0f) return;
+  // Half a texel inside the block, so the nearest-filtered far edge cannot land
+  // on the blank padding and drop the last column or row of the rectangle.
+  const float cellX = static_cast<float>((kSolidCell % kAtlasCols) * kCell);
+  const float cellY = static_cast<float>((kSolidCell / kAtlasCols) * kCell);
+  constexpr float kInset = 0.5f;
+  pushQuad(x, y, width, height, (cellX + kInset) / kAtlasWidth,
+           (cellY + kInset) / kAtlasHeight, (cellX + kCell - kInset) / kAtlasWidth,
+           (cellY + kCell - kInset) / kAtlasHeight, color);
 }
 
 void Hud::text(float x, float y, float scale, const glm::vec4& color,

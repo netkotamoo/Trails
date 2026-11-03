@@ -7,6 +7,7 @@
 
 #include "core/config.hpp"
 #include "core/math_utils.hpp"
+#include "core/tuning.hpp"
 #include "world/terrain.hpp"
 
 namespace trails {
@@ -279,11 +280,16 @@ void Bike::updateOrientation(const BikeInput& input, float dt) {
 LandingVerdict Bike::judgeLanding(const LandingSample& sample) {
   LandingVerdict verdict;
 
+  // The thresholds the rule is judged against come from the difficulty the
+  // player picked on the settings screen (see tuning.hpp). kHarsh is the
+  // default and is byte for byte the tuning this rule has always shipped with.
+  const tuning::Values limits = tuning::valuesFor(tuning::level());
+
   // 1. Bike-up alignment against the surface the wheels found. This is the one
-  //    factor with no "it was only a graze" escape: more than 45 deg off the
-  //    surface normal means the bike is on its side, and that is a crash however
-  //    gently it got there.
-  if (sample.upAngle > bike::kCrashUpAngle) {
+  //    factor with no "it was only a graze" escape: leaning past the allowance
+  //    means the bike is on its side, and that is a crash however gently it got
+  //    there.
+  if (sample.upAngle > limits.crashUpAngle) {
     verdict.crash = true;
     verdict.factor = LandingFactor::kUpAlignment;
     return verdict;
@@ -292,22 +298,22 @@ LandingVerdict Bike::judgeLanding(const LandingSample& sample) {
   //    some pace - a slow, sideways roll-in should just be awkward. This guard,
   //    and the one on the residual spin below, are what keep a light touch-down
   //    harmless: brush the ground slowly and neither of them can fire.
-  if (sample.headingError > bike::kCrashHeadingAngle &&
-      sample.impactSpeed > bike::kCrashHeadingImpact) {
+  if (sample.headingError > limits.crashHeadingAngle &&
+      sample.impactSpeed > limits.crashHeadingImpact) {
     verdict.crash = true;
     verdict.factor = LandingFactor::kHeading;
     return verdict;
   }
   // 3a. Impact speed along the surface normal.
-  if (sample.impactSpeed > bike::kCrashImpactSpeed) {
+  if (sample.impactSpeed > limits.crashImpactSpeed) {
     verdict.crash = true;
     verdict.factor = LandingFactor::kImpactSpeed;
     return verdict;
   }
   // 3b. Still rotating hard when the wheels touched. Front-wheel-first on its own
   //     is deliberately not a factor here - it is a recoverable landing.
-  if (sample.spinRate > bike::kCrashSpinRate &&
-      sample.impactSpeed > bike::kCrashSpinImpact) {
+  if (sample.spinRate > limits.crashSpinRate &&
+      sample.impactSpeed > limits.crashSpinImpact) {
     verdict.crash = true;
     verdict.factor = LandingFactor::kResidualSpin;
   }

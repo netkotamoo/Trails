@@ -52,6 +52,23 @@ inline constexpr float kJumpLength   = kJumpRampLen + kJumpTableLen + kJumpLandL
 inline constexpr float kJumpEndZ     = kJumpStartZ + kJumpLength;
 }  // namespace park
 
+// --- Milestone 6b: the placeholder playground --------------------------------
+// Until the real bike-park track arrives, "Playground" is one endless flat pad.
+// There is no shape to read speed from on a flat surface, so the pad is laid
+// out as a checker with a little grain: the eye needs something to run past.
+namespace playground {
+inline constexpr float kHalfSize = 1920.0f;  // 3840 m across - effectively endless
+inline constexpr int   kGrid     = 192;      // 20 m cells, so the ground has scale
+}  // namespace playground
+
+// --- Milestone 6b: menus and screens ----------------------------------------
+namespace ui {
+/** How long the loading card is held while a map is swapped in, in seconds. */
+inline constexpr float kLoadingSeconds = 1.2f;
+/** One press of a volume key moves a fader by this much. */
+inline constexpr float kVolumeStep = 0.1f;
+}  // namespace ui
+
 // --- Simulation -------------------------------------------------------------
 namespace sim {
 // Fixed physics timestep, decoupled from the render framerate. 120 Hz keeps the
@@ -141,16 +158,10 @@ inline constexpr float kTuckSpeedGain    = 1.15f;
 // --- Landing judgement: the three-factor rule -------------------------------
 /** Hops shorter than this are not judged at all. */
 inline constexpr float kLandingMinAirTime = 0.12f;
-/** 1. Angle between the bike's up vector and the surface normal. */
-inline constexpr float kCrashUpAngle      = 0.785f;  // 45 deg
-/** 2. Facing versus direction of travel - only matters if you hit with some pace. */
-inline constexpr float kCrashHeadingAngle = 1.05f;   // 60 deg
-inline constexpr float kCrashHeadingImpact = 3.0f;   // m/s
-/** 3a. Downward speed along the surface normal. */
-inline constexpr float kCrashImpactSpeed  = 9.5f;    // m/s
-/** 3b. Still spinning hard on touchdown - only matters if you hit with some pace. */
-inline constexpr float kCrashSpinRate     = 7.5f;    // rad/s
-inline constexpr float kCrashSpinImpact   = 4.0f;    // m/s
+// The six crash thresholds the rule is judged against are deliberately not here
+// any more: the player chooses how punishing they are from the settings screen,
+// so they live in tuning.hpp instead. `tuning::Level::kHarsh` is byte for byte
+// the tuning this file used to carry.
 /**
  * The frame finding the dirt also counts as touchdown. Parked on its wheels the
  * centre of mass rides 1.068 m up and it bottoms out at 0.990 m, so this sits

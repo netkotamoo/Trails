@@ -14,6 +14,9 @@ using math::lerp;
 using math::smoothstep;
 using math::valueNoise;
 
+/** The live selection. Everything below reads it; nothing else writes it. */
+MapId g_map = MapId::kTimeTrial;
+
 /**
  * How much of the sculpted table-top applies at (x, z): 1 on the deck, falling
  * smoothly to 0 across the blend, so the feature has no seam to ride into.
@@ -88,9 +91,70 @@ float rawHeight(float x, float z) {
   return h;
 }
 
+/**
+ * The playground pad: dead flat, and large enough that no rider on earth will
+ * reach the edge - which is what "infinite" means in practice here.
+ *
+ * A flat surface with one colour would give the eye nothing to judge speed by,
+ * so it is laid out as a checker of dirt tones with a little grain on top. The
+ * squares are the whole visual cue that the bike is moving.
+ */
+void buildFlatMesh(MeshData& out) {
+  const int n = playground::kGrid;
+  const int nv = n + 1;
+  const float half = playground::kHalfSize;
+  const float step = (half * 2.0f) / static_cast<float>(n);
+
+  const glm::vec3 padA = math::hexToLinear(0x6d6152);
+  const glm::vec3 padB = math::hexToLinear(0x7d7059);
+
+  out.clear();
+  out.vertices.resize(static_cast<size_t>(nv) * static_cast<size_t>(nv));
+  out.indices.reserve(static_cast<size_t>(n) * static_cast<size_t>(n) * 6);
+
+  for (int iz = 0; iz < nv; ++iz) {
+    const float z = -half + step * static_cast<float>(iz);
+    for (int ix = 0; ix < nv; ++ix) {
+      const float x = -half + step * static_cast<float>(ix);
+      const float grain = valueNoise(x * 0.013f, z * 0.013f) * 0.5f + 0.5f;
+      glm::vec3 c = (((ix + iz) & 1) == 0) ? padA : padB;
+      c *= 0.90f + 0.14f * grain;
+      out.vertices[static_cast<size_t>(iz) * nv + ix] = {glm::vec3(x, 0.0f, z), c};
+    }
+  }
+
+  // Counter-clockwise seen from above so the faces point up, exactly as the
+  // hillside mesh is wound.
+  for (int iz = 0; iz < n; ++iz) {
+    for (int ix = 0; ix < n; ++ix) {
+      const uint32_t a = static_cast<uint32_t>(iz) * nv + ix;
+      const uint32_t b = static_cast<uint32_t>(iz) * nv + ix + 1;
+      const uint32_t c = static_cast<uint32_t>(iz + 1) * nv + ix + 1;
+      const uint32_t d = static_cast<uint32_t>(iz + 1) * nv + ix;
+
+      out.indices.push_back(a);
+      out.indices.push_back(d);
+      out.indices.push_back(c);
+      out.indices.push_back(a);
+      out.indices.push_back(c);
+      out.indices.push_back(b);
+    }
+  }
+}
+
 }  // namespace
 
+void setMap(MapId id) { g_map = id; }
+
+MapId map() { return g_map; }
+
+const char* mapName(MapId id) {
+  return id == MapId::kPlayground ? "PLAYGROUND" : "TIME TRIAL";
+}
+
 float height(float x, float z) {
+  if (g_map == MapId::kPlayground) return 0.0f;  // the pad has no shape at all
+
   const float t = clamp01((z + park::kLength * 0.5f) / park::kLength);
   const float raw = rawHeight(x, z);
 
@@ -158,6 +222,11 @@ RayHit raycast(const glm::vec3& origin, const glm::vec3& direction, float maxDis
 }
 
 void buildMesh(MeshData& out) {
+  if (g_map == MapId::kPlayground) {
+    buildFlatMesh(out);
+    return;
+  }
+
   const int nx = park::kGridX;
   const int nz = park::kGridZ;
   const int nxv = nx + 1;

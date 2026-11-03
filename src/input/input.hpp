@@ -6,6 +6,20 @@ struct GLFWwindow;
 namespace trails {
 
 /**
+ * Edge-triggered menu navigation: true only on the frame a control was first
+ * pressed. A menu wants "was pressed", not "is held" - holding down would
+ * otherwise run the selection off the end of the list.
+ */
+struct MenuNav {
+  bool up = false;
+  bool down = false;
+  bool left = false;
+  bool right = false;
+  bool confirm = false;
+  bool back = false;
+};
+
+/**
  * Keyboard and gamepad sampling.
  *
  * Digital keys ramp toward their target at a fixed rate *per second*, and the
@@ -22,8 +36,8 @@ class Input {
 
   const BikeInput& bikeInput() const { return bikeInput_; }
 
-  /** True once the player has asked to close the window (Esc or the X button). */
-  bool quitRequested() const { return quitRequested_; }
+  /** Menu navigation for this frame. Only meaningful while a screen is up. */
+  const MenuNav& menu() const { return menu_; }
 
   /** True when a gamepad is connected and driving the bike this frame. */
   bool gamepadActive() const { return gamepadActive_; }
@@ -40,7 +54,8 @@ class Input {
   bool gamepadActive_ = false;
 
   BikeInput bikeInput_{};
-  bool quitRequested_ = false;
+  MenuNav menu_;
+  MenuNav menuHeld_;  // last frame's raw states, so `menu_` can be an edge
 };
 
 }  // namespace trails

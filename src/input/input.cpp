@@ -13,6 +13,8 @@ constexpr float kThrottleRate = 11.0f;
 constexpr float kSteerRate = 13.0f;
 constexpr float kSpinRate = 9.0f;
 constexpr float kStickDeadzone = 0.15f;
+/** How far past the deadzone a stick has to be pushed to count as a menu press. */
+constexpr float kMenuStick = 0.60f;
 
 /** Rescales a stick axis so the edge of the deadzone maps to zero. */
 float applyDeadzone(float v) {
@@ -44,13 +46,12 @@ void Input::init(GLFWwindow* window) {
   resetHeld_ = false;
   gamepadActive_ = false;
   bikeInput_ = BikeInput{};
-  quitRequested_ = false;
+  menu_ = MenuNav{};
+  menuHeld_ = MenuNav{};
 }
 
 void Input::update(float dt) {
   if (window_ == nullptr || dt <= 0.0f) return;
-
-  if (keyDown(window_, GLFW_KEY_ESCAPE)) quitRequested_ = true;
 
   // --- Keyboard ------------------------------------------------------------
   float throttleTarget = 0.0f;
@@ -116,9 +117,10 @@ void Input::update(float dt) {
       preloadNow = preloadNow ||
                    state.buttons[GLFW_GAMEPAD_BUTTON_A] == GLFW_PRESS;
 
-      // Back / Start send the rider back to the trailhead.
+      // Back / Start send the rider back to the trailhead. Start used to do it
+      // as well; now that there is a pause menu it opens that instead, and Back
+      // keeps the reset it always had.
       resetNow = resetNow ||
-                 state.buttons[GLFW_GAMEPAD_BUTTON_START] == GLFW_PRESS ||
                  state.buttons[GLFW_GAMEPAD_BUTTON_BACK] == GLFW_PRESS;
 
       analogue = std::abs(state.axes[GLFW_GAMEPAD_AXIS_LEFT_X]) > kStickDeadzone ||
@@ -154,6 +156,47 @@ void Input::update(float dt) {
   bikeInput_.spin = spin_;
   bikeInput_.tuck = tuckNow;
   bikeInput_.preload = preloadNow;
+
+  // --- Menu navigation ------------------------------------------------------
+  // Sampled on the same tick as everything else, but edge-triggered. Escape is
+  // a *back* press here rather than a straight quit: the window X button still
+  // closes the game, and once there is a main menu, Escape belongs to it.
+  MenuNav raw;
+  raw.up = keyDown(window_, GLFW_KEY_W) || keyDown(window_, GLFW_KEY_UP);
+  raw.down = keyDown(window_, GLFW_KEY_S) || keyDown(window_, GLFW_KEY_DOWN);
+  raw.left = keyDown(window_, GLFW_KEY_A) || keyDown(window_, GLFW_KEY_LEFT);
+  raw.right = keyDown(window_, GLFW_KEY_D) || keyDown(window_, GLFW_KEY_RIGHT);
+  raw.confirm = keyDown(window_, GLFW_KEY_ENTER) || keyDown(window_, GLFW_KEY_KP_ENTER) ||
+                keyDown(window_, GLFW_KEY_SPACE);
+  raw.back = keyDown(window_, GLFW_KEY_ESCAPE);
+
+  if (glfwJoystickPresent(pad) && glfwJoystickIsGamepad(pad)) {
+    GLFWgamepadstate state{};
+    if (glfwGetGamepadState(pad, &state)) {
+      const float stickX = applyDeadzone(state.axes[GLFW_GAMEPAD_AXIS_LEFT_X]);
+      const float stickY = applyDeadzone(state.axes[GLFW_GAMEPAD_AXIS_LEFT_Y]);
+      raw.up = raw.up || stickY < -kMenuStick ||
+               state.buttons[GLFW_GAMEPAD_BUTTON_DPAD_UP] == GLFW_PRESS;
+      raw.down = raw.down || stickY > kMenuStick ||
+                 state.buttons[GLFW_GAMEPAD_BUTTON_DPAD_DOWN] == GLFW_PRESS;
+      raw.left = raw.left || stickX < -kMenuStick ||
+                 state.buttons[GLFW_GAMEPAD_BUTTON_DPAD_LEFT] == GLFW_PRESS;
+      raw.right = raw.right || stickX > kMenuStick ||
+                  state.buttons[GLFW_GAMEPAD_BUTTON_DPAD_RIGHT] == GLFW_PRESS;
+      raw.confirm = raw.confirm ||
+                    state.buttons[GLFW_GAMEPAD_BUTTON_A] == GLFW_PRESS;
+      raw.back = raw.back || state.buttons[GLFW_GAMEPAD_BUTTON_B] == GLFW_PRESS ||
+                 state.buttons[GLFW_GAMEPAD_BUTTON_START] == GLFW_PRESS;
+    }
+  }
+
+  menu_.up = raw.up && !menuHeld_.up;
+  menu_.down = raw.down && !menuHeld_.down;
+  menu_.left = raw.left && !menuHeld_.left;
+  menu_.right = raw.right && !menuHeld_.right;
+  menu_.confirm = raw.confirm && !menuHeld_.confirm;
+  menu_.back = raw.back && !menuHeld_.back;
+  menuHeld_ = raw;
 }
 
 }  // namespace trails

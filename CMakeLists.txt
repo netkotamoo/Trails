@@ -59,6 +59,7 @@ set(TRAILS_SOURCES
   src/camera/chase_camera.cpp
   src/input/input.cpp
   src/audio/audio.cpp
+  src/ui/menu.cpp
   src/app/app.cpp
 )
 

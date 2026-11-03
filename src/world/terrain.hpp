@@ -5,6 +5,23 @@
 
 namespace trails::terrain {
 
+/** Which world every other call in this file reads from. */
+enum class MapId : int { kTimeTrial = 0, kPlayground = 1 };
+
+/**
+ * Selects the world. Only one is live at a time and every query below is
+ * answered from it, so the rendered mesh and the bike's wheel raycasts can
+ * never end up looking at different maps.
+ *
+ * `kTimeTrial` is the sculpted hillside the game has shipped since Milestone 3;
+ * `kPlayground` is a flat pad, standing in until the real park track arrives.
+ */
+void setMap(MapId id);
+MapId map();
+
+/** Display name for the loading card and the menu, e.g. "TIME TRIAL". */
+const char* mapName(MapId id);
+
 /**
  * Terrain height in metres at world position (x, z).
  * Single source of truth: the rendered mesh and the bike's wheel raycasts both

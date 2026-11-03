@@ -15,11 +15,13 @@
 #include "camera/chase_camera.hpp"
 #include "core/config.hpp"
 #include "core/math_utils.hpp"
+#include "core/tuning.hpp"
 #include "input/input.hpp"
 #include "render/gl_core.hpp"
 #include "render/hud.hpp"
 #include "render/mesh.hpp"
 #include "render/renderer.hpp"
+#include "ui/menu.hpp"
 #include "world/environment.hpp"
 #include "world/terrain.hpp"
 
@@ -98,10 +100,11 @@ glm::vec4 awardColor(const TrickAward& award) {
 /**
  * Speedometer bottom right, session score top right, award popups bottom
  * centre, control hints bottom left. Glyph scales are whole numbers so the
- * 5x7 bitmap stays crisp.
+ * 5x7 bitmap stays crisp. The hint wording follows whichever device is driving,
+ * which is what the brief means by prompts switching when the device changes.
  */
 void drawHud(Hud& hud, const Bike& bike, const std::vector<HudPopup>& popups, int width,
-             int height) {
+             int height, bool gamepad) {
   hud.begin(width, height);
 
   const float scale = math::clamp(std::round(static_cast<float>(height) / 360.0f), 2.0f, 4.0f);
@@ -136,9 +139,13 @@ void drawHud(Hud& hud, const Bike& bike, const std::vector<HudPopup>& popups, in
   // --- Control hints, bottom left ------------------------------------------
   const glm::vec4 hint(1.0f, 1.0f, 1.0f, 0.72f);
   float hintY = static_cast<float>(height) - pad - Hud::glyphHeight(scale) - line;
-  hud.text(pad, hintY, scale, hint, "W/S PEDAL  A/D STEER  ARROWS AIR");
+  hud.text(pad, hintY, scale, hint,
+           gamepad ? "L STICK STEER  R STICK SPIN  A HOP"
+                   : "W/S PEDAL  A/D STEER  ARROWS AIR");
   hintY += line;
-  hud.text(pad, hintY, scale, hint, "Q/E SPIN  SHIFT TUCK  SPACE HOP  R RESET");
+  hud.text(pad, hintY, scale, hint,
+           gamepad ? "LB TUCK  BACK RESET  START PAUSE"
+                   : "Q/E SPIN  SHIFT TUCK  SPACE HOP  R RESET  ESC PAUSE");
 
   // --- Award popups, bottom centre -----------------------------------------
   const float popupScale = scale + 1.0f;
@@ -888,6 +895,91 @@ int runSelfTest() {
     audio.shutdown();
   }
 
+  // --- Milestone 6b: difficulty --------------------------------------------
+  // The landing rule is now judged against the grade the player picked, and
+  // every check above was written against the shipped one, so pin the shipped
+  // grade first - and then prove the other two grades actually differ.
+  {
+    tuning::setLevel(tuning::Level::kHarsh);
+    const tuning::Values harsh = tuning::valuesFor(tuning::Level::kHarsh);
+    const tuning::Values medium = tuning::valuesFor(tuning::Level::kMedium);
+    const tuning::Values assisted = tuning::valuesFor(tuning::Level::kAssisted);
+
+    report("the harsh grade is byte for byte the tuning the game shipped with",
+           harsh.crashUpAngle == 0.785f && harsh.crashImpactSpeed == 9.5f &&
+               harsh.crashSpinRate == 7.5f,
+           "up " + number(harsh.crashUpAngle) + " rad, impact " +
+               number(harsh.crashImpactSpeed) + " m/s");
+
+    report("each easier grade is at least as forgiving, threshold by threshold",
+           assisted.crashUpAngle >= medium.crashUpAngle &&
+               medium.crashUpAngle >= harsh.crashUpAngle &&
+               assisted.crashImpactSpeed >= medium.crashImpactSpeed &&
+               medium.crashImpactSpeed >= harsh.crashImpactSpeed &&
+               assisted.crashSpinRate >= medium.crashSpinRate &&
+               medium.crashSpinRate >= harsh.crashSpinRate,
+           "up " + number(harsh.crashUpAngle) + " -> " + number(medium.crashUpAngle) +
+               " -> " + number(assisted.crashUpAngle) + " rad");
+
+    // A landing that is judged one way at one grade must be judged the other
+    // way at another; otherwise the setting is decoration.
+    LandingSample rough;
+    rough.upAngle = 1.0f;  // between harsh' 0.785 and assisted's 1.20
+    rough.headingError = 0.0f;
+    rough.impactSpeed = 1.0f;
+    rough.spinRate = 0.0f;
+
+    tuning::setLevel(tuning::Level::kHarsh);
+    const bool harshVerdict = Bike::judgeLanding(rough).crash;
+    tuning::setLevel(tuning::Level::kAssisted);
+    const bool assistedVerdict = Bike::judgeLanding(rough).crash;
+    report("the difficulty setting actually changes a landing's verdict",
+           harshVerdict && !assistedVerdict,
+           "1.00 rad lean: harsh -> " + std::string(harshVerdict ? "crash" : "clean") +
+               ", assisted -> " + std::string(assistedVerdict ? "crash" : "clean"));
+
+    tuning::setLevel(tuning::Level::kHarsh);  // the shipped feel for anything after
+  }
+
+  // --- Milestone 6b: the playground map ------------------------------------
+  {
+    terrain::setMap(terrain::MapId::kPlayground);
+
+    bool flat = true;
+    for (int i = 0; i < 25; ++i) {
+      const float x = -900.0f + 75.0f * static_cast<float>(i % 5);
+      const float z = -900.0f + 75.0f * static_cast<float>(i / 5);
+      if (std::abs(terrain::height(x, z)) > 0.001f) flat = false;
+    }
+    report("the playground pad is dead flat, in every direction", flat,
+           "25 samples across 1.8 km");
+
+    const glm::vec3 up = terrain::normal(123.0f, -456.0f);
+    report("the playground surface normal points straight up", up.y > 0.999f,
+           "n.y " + number(up.y));
+
+    MeshData pad;
+    terrain::buildMesh(pad);
+    report("the playground builds a mesh to draw",
+           pad.indices.size() >= 6 && !pad.vertices.empty(),
+           integer(static_cast<int>(pad.indices.size() / 3)) + " triangles");
+
+    const terrain::RayHit hit = terrain::raycast(glm::vec3(500.0f, 40.0f, -700.0f),
+                                                 glm::vec3(0.0f, -1.0f, 0.0f), 200.0f);
+    report("a wheel ray never misses the playground pad",
+           hit.hit && std::abs(hit.point.y) < 0.05f,
+           hit.hit ? "hit at y " + number(hit.point.y) + " m" : "no hit in 200 m");
+
+    // Selecting the time trial back must restore the sculpted hill: the drawn
+    // mesh and the wheel rays are answered from the same selection.
+    terrain::setMap(terrain::MapId::kTimeTrial);
+    const float topY = terrain::height(0.0f, park::kTrailheadZ);
+    const float bottomY = terrain::height(0.0f, park::kFinishZ);
+    report("switching back to the time trial restores the sculpted hill",
+           bottomY < topY - 40.0f,
+           "top " + number(topY) + " m -> bottom " + number(bottomY) + " m");
+  }
+
   std::printf("%s (%d failure%s)\n", failures == 0 ? "PASSED" : "FAILED", failures,
               failures == 1 ? "" : "s");
   return failures == 0 ? 0 : 1;
@@ -948,7 +1040,17 @@ int runGame(const AppConfig& config) {
     return 1;
   }
 
+  // One mesh object serves every map: upload() reallocates its buffers, so
+  // swapping worlds is just "build the other mesh into the same place". The
+  // rendered ground and the bike's wheel raycasts both read terrain::height(),
+  // and setMap() moves them together, so they can never disagree.
   Mesh terrainMesh;
+  const auto loadTerrain = [&terrainMesh](terrain::MapId id) {
+    terrain::setMap(id);
+    MeshData data;
+    terrain::buildMesh(data);
+    terrainMesh.upload(data);
+  };
   {
     MeshData data;
     terrain::buildMesh(data);
@@ -987,13 +1089,83 @@ int runGame(const AppConfig& config) {
     std::fprintf(stderr, "[app] no audio device available; running silently.\n");
   }
 
+  // --- Milestone 6b: the screens ------------------------------------------
+  UiState ui;
+  ui.mapName = terrain::mapName(terrain::map());
+  ui.difficulty = static_cast<int>(tuning::level());
+
   double previousTime = glfwGetTime();
   double accumulator = 0.0;
   float previousImpact = 0.0f;
   bool wasCrashed = false;
   std::vector<HudPopup> popups;
 
-  while (glfwWindowShouldClose(window) != GLFW_TRUE && !input.quitRequested()) {
+  /**
+   * Puts the bike back on the trailhead of the current map and forgets the
+   * frame-to-frame state that belongs to the world that was just left. Shared
+   * by "start", "restart" and every map swap.
+   */
+  const auto placeAtStart = [&]() {
+    bike.reset(spawnPoint(), 0.0f);
+    chase.reset(bike);
+    popups.clear();
+    previousImpact = 0.0f;
+    wasCrashed = false;
+    accumulator = 0.0;
+    bike.clearAwards();
+  };
+
+  /**
+   * Applies whatever the menu asked for. The menu only decides; every side
+   * effect - the mesh swap, the bike reset, the audio device, the swap interval
+   * - happens here, in one place where it can be seen.
+   */
+  const auto applyAction = [&](MenuAction action) {
+    switch (action) {
+      case MenuAction::kPlay: {
+        const terrain::MapId id = ui.pendingMap == 1 ? terrain::MapId::kPlayground
+                                                     : terrain::MapId::kTimeTrial;
+        loadTerrain(id);
+        ui.mapName = terrain::mapName(id);
+        ui.loadingTotal = ui::kLoadingSeconds;
+        ui.loadingTimer = ui::kLoadingSeconds;
+        ui.screen = Screen::kLoading;
+        placeAtStart();
+        break;
+      }
+      case MenuAction::kResume:
+        ui.screen = Screen::kPlaying;
+        accumulator = 0.0;
+        break;
+      case MenuAction::kRestart:
+        placeAtStart();
+        ui.screen = Screen::kPlaying;
+        break;
+      case MenuAction::kOpenSettings:
+      case MenuAction::kLeaveSettings:
+        break;  // the screen change already happened inside the menu
+      case MenuAction::kMainMenu:
+        ui.screen = Screen::kMainMenu;
+        ui.mainIndex = 0;
+        break;
+      case MenuAction::kQuit:
+        glfwSetWindowShouldClose(window, GLFW_TRUE);
+        break;
+      case MenuAction::kVolumesChanged:
+        audio.setVolumes(ui.volumes[0], ui.volumes[1], ui.volumes[2]);
+        break;
+      case MenuAction::kVsyncChanged:
+        glfwSwapInterval(ui.vsync ? 1 : 0);
+        break;
+      case MenuAction::kDifficultyChanged:
+        tuning::setLevel(static_cast<tuning::Level>(ui.difficulty));
+        break;
+      case MenuAction::kNone:
+        break;
+    }
+  };
+
+  while (glfwWindowShouldClose(window) != GLFW_TRUE) {
     glfwPollEvents();
 
     const double now = glfwGetTime();
@@ -1003,46 +1175,81 @@ int runGame(const AppConfig& config) {
     const float frameDt = static_cast<float>(elapsed);
 
     input.update(frameDt);
+    ui.gamepad = input.gamepadActive();
+
+    // --- The screens: exactly one is up at a time -------------------------
+    if (ui.screen == Screen::kPlaying) {
+      // Escape - or a pad's START / B - opens the pause menu, which is where
+      // quitting now lives. The window's X button still closes the game.
+      if (input.menu().back) {
+        ui.screen = Screen::kPaused;
+        ui.pauseIndex = 0;
+        audio.play(Sfx::kUiClick, 0.7f);
+      }
+    } else if (ui.screen == Screen::kLoading) {
+      ui.loadingTimer -= frameDt;
+      if (ui.loadingTimer <= 0.0f) {
+        ui.loadingTimer = 0.0f;
+        ui.screen = Screen::kPlaying;
+        accumulator = 0.0;
+      }
+    } else {
+      const int mainBefore = ui.mainIndex;
+      const int pauseBefore = ui.pauseIndex;
+      const int setBefore = ui.settingsIndex;
+      const MenuAction action = handleMenuInput(ui, input.menu());
+      const bool moved = ui.mainIndex != mainBefore || ui.pauseIndex != pauseBefore ||
+                         ui.settingsIndex != setBefore;
+      // A click for every press: quieter when it only moved the highlight,
+      // louder when it committed to something.
+      if (moved || action != MenuAction::kNone) {
+        audio.play(Sfx::kUiClick, moved && action == MenuAction::kNone ? 0.5f : 0.7f);
+      }
+      applyAction(action);
+    }
 
     // --- Fixed-timestep simulation, decoupled from the framerate -----------
-    const BikeInput bikeInput = input.bikeInput();
-    accumulator += elapsed;
-    int steps = 0;
-    while (accumulator >= sim::kFixedDt && steps < sim::kMaxSteps) {
-      bike.step(bikeInput, sim::kFixedDt);
-      accumulator -= sim::kFixedDt;
-      ++steps;
-    }
-    if (steps >= sim::kMaxSteps) accumulator = 0.0;  // drop the backlog, stay real-time
+    // Only while the world is live: a menu freezes the bike where it stands.
+    if (ui.screen == Screen::kPlaying) {
+      const BikeInput bikeInput = input.bikeInput();
+      accumulator += elapsed;
+      int steps = 0;
+      while (accumulator >= sim::kFixedDt && steps < sim::kMaxSteps) {
+        bike.step(bikeInput, sim::kFixedDt);
+        accumulator -= sim::kFixedDt;
+        ++steps;
+      }
+      if (steps >= sim::kMaxSteps) accumulator = 0.0;  // drop the backlog, stay real-time
 
-    // --- Audio: what the mixer should be doing this frame ------------------
+      // --- Feedback -------------------------------------------------------
+      const float impact = bike.lastLandingImpact();
+      if (impact > 3.0f && std::abs(impact - previousImpact) > 0.25f) {
+        chase.addShake(math::clamp(impact / 26.0f, 0.0f, 0.8f));
+        const float hit = math::clamp01(impact / 14.0f);
+        audio.play(impact > 8.0f ? Sfx::kLandingHard : Sfx::kLandingSoft, hit);
+        if (impact > 6.0f) audio.play(Sfx::kSpring, hit);
+      }
+      previousImpact = impact;
+
+      // A crash is one big hit, not a run of small ones.
+      if (bike.crashed() && !wasCrashed) {
+        chase.addShake(0.9f);
+        audio.play(Sfx::kCrash, 1.0f);
+      }
+      wasCrashed = bike.crashed();
+    }
+
+    // --- Audio: what the mixer should be doing this frame -----------------
+    // Standing still in a menu: wind and tyres fall silent and only the
+    // ambient bed remains, which is what the brief asks for.
     AudioState sound;
-    sound.speed = bike.speed();
-    sound.speedMax = bike::kMaxSpeed;
-    sound.grounded = !bike.airborne();
-    sound.tucked = bike.tucked();
+    if (ui.screen == Screen::kPlaying || ui.screen == Screen::kLoading) {
+      sound.speed = bike.speed();
+      sound.speedMax = bike::kMaxSpeed;
+      sound.grounded = !bike.airborne();
+      sound.tucked = bike.tucked();
+    }
     audio.update(sound);
-
-    // --- Feedback ---------------------------------------------------------
-    const float impact = bike.lastLandingImpact();
-    if (impact > 3.0f && std::abs(impact - previousImpact) > 0.25f) {
-      chase.addShake(math::clamp(impact / 26.0f, 0.0f, 0.8f));
-      const float hit = math::clamp01(impact / 14.0f);
-      audio.play(impact > 8.0f ? Sfx::kLandingHard : Sfx::kLandingSoft, hit);
-      if (impact > 6.0f) audio.play(Sfx::kSpring, hit);
-    }
-    previousImpact = impact;
-
-    // A crash is one big hit, not a run of small ones.
-    if (bike.crashed() && !wasCrashed) {
-      chase.addShake(0.9f);
-      audio.play(Sfx::kCrash, 1.0f);
-    }
-    wasCrashed = bike.crashed();
-
-    // Reset is the one menu-like action this milestone has, so it carries the
-    // UI click; the menus themselves arrive in M6b.
-    if (bikeInput.reset) audio.play(Sfx::kUiClick, 0.7f);
 
     chase.update(bike, frameDt);
 
@@ -1079,24 +1286,31 @@ int runGame(const AppConfig& config) {
     renderer.drawMesh(bikeWheelMesh, frontWheelModel, riderAlpha);
     renderer.endFrame();
 
-    // --- Milestone 4: the heads-up display --------------------------------
-    // Collect whatever was scored this frame, then let the overlay age it.
-    for (HudPopup& popup : popups) popup.age += frameDt;
-    popups.erase(std::remove_if(popups.begin(), popups.end(),
-                                [](const HudPopup& popup) {
-                                  return popup.age >= tricks::kPopupLife;
-                                }),
-                 popups.end());
+    // --- Overlay: the HUD while riding, a screen over the top otherwise ---
+    if (ui.screen == Screen::kPlaying) {
+      // --- Milestone 4: the heads-up display ------------------------------
+      // Collect whatever was scored this frame, then let the overlay age it.
+      for (HudPopup& popup : popups) popup.age += frameDt;
+      popups.erase(std::remove_if(popups.begin(), popups.end(),
+                                  [](const HudPopup& popup) {
+                                    return popup.age >= tricks::kPopupLife;
+                                  }),
+                   popups.end());
 
-    for (int i = 0; i < bike.awardCount(); ++i) {
-      const TrickAward& award = bike.award(i);
-      popups.push_back(HudPopup{awardLabel(award), awardColor(award), 0.0f});
+      for (int i = 0; i < bike.awardCount(); ++i) {
+        const TrickAward& award = bike.award(i);
+        popups.push_back(HudPopup{awardLabel(award), awardColor(award), 0.0f});
+      }
+      bike.clearAwards();
+      const size_t maxPopups = static_cast<size_t>(tricks::kMaxPopups);
+      if (popups.size() > maxPopups) popups.erase(popups.begin(), popups.end() - maxPopups);
+
+      drawHud(hud, bike, popups, framebufferWidth, framebufferHeight, ui.gamepad);
+    } else if (ui.screen == Screen::kLoading) {
+      drawLoading(hud, ui, framebufferWidth, framebufferHeight);
+    } else {
+      drawMenu(hud, ui, framebufferWidth, framebufferHeight);
     }
-    bike.clearAwards();
-    const size_t maxPopups = static_cast<size_t>(tricks::kMaxPopups);
-    if (popups.size() > maxPopups) popups.erase(popups.begin(), popups.end() - maxPopups);
-
-    drawHud(hud, bike, popups, framebufferWidth, framebufferHeight);
 
     glfwSwapBuffers(window);
   }
