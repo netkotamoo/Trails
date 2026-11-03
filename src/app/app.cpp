@@ -9,6 +9,7 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 
+#include "audio/audio.hpp"
 #include "bike/bike.hpp"
 #include "bike/bike_model.hpp"
 #include "camera/chase_camera.hpp"
@@ -810,6 +811,83 @@ int runSelfTest() {
     }
   }
 
+  // --- Milestone 6a: audio --------------------------------------------------
+  // The mixer is pure DSP, so it can be rendered here with no device and the
+  // result measured. What cannot be checked from code is whether it *sounds*
+  // right - that is the playtest, and it is called out in the summary.
+  {
+    AudioSynth synth;
+    synth.prepare(48000.0);
+    std::vector<float> buffer(static_cast<size_t>(2 * 4800));  // 0.1 s of stereo
+
+    // Filters and the gust walk start from rest, so let a few blocks go by
+    // before measuring anything: otherwise the ramp-up flatters the reading.
+    const auto settle = [&](const AudioState& state, float master, float effects,
+                            float ambient) {
+      synth.setState(state);
+      synth.setVolumes(master, effects, ambient);
+      for (int i = 0; i < 8; ++i) synth.render(buffer.data(), 4800);
+    };
+
+    AudioState idle;
+    idle.speed = 0.0f;
+    idle.speedMax = 25.0f;
+    idle.grounded = true;
+
+    settle(idle, 1.0f, 1.0f, 1.0f);
+    const float idleRms = synth.lastRms();
+
+    AudioState fast = idle;
+    fast.speed = 25.0f;
+    settle(fast, 1.0f, 1.0f, 1.0f);
+    const float fastRms = synth.lastRms();
+    const float fastPeak = synth.lastPeak();
+
+    report("the wind and tyres get louder as the bike speeds up",
+           fastRms > idleRms * 2.0f && fastRms > 0.005f,
+           "rms " + number(idleRms) + " standing still -> " + number(fastRms) +
+               " at 25 m/s");
+    report("the mix stays inside full scale and never produces a NaN",
+           fastPeak <= 1.0f && fastPeak > 0.0f && std::isfinite(fastRms),
+           "peak " + number(fastPeak));
+
+    // Tyre roll is a ground sound: fully tucked away with the wheels off the
+    // ground, everything else being equal.
+    AudioState airborne = fast;
+    airborne.grounded = false;
+    settle(airborne, 1.0f, 1.0f, 1.0f);
+    const float airborneRms = synth.lastRms();
+    report("the tyre roll drops out when the wheels leave the ground",
+           airborneRms < fastRms && fastRms - airborneRms > 0.001f,
+           "rms " + number(fastRms) + " on the dirt -> " + number(airborneRms) +
+               " in the air");
+
+    // Park the bike: with the ambient fader down there should be nothing at all
+    // until a one-shot arrives, and then it should be unmistakable.
+    synth.setState(idle);
+    synth.setVolumes(1.0f, 1.0f, 0.0f);
+    for (int i = 0; i < 4; ++i) synth.render(buffer.data(), 4800);
+    const float quietPeak = synth.lastPeak();
+
+    synth.trigger(Sfx::kCrash, 1.0f);
+    synth.render(buffer.data(), 4800);
+    const float crashPeak = synth.lastPeak();
+    report("a crash is heard over an otherwise silent bike",
+           quietPeak < 1e-6f && crashPeak > 0.1f,
+           "peak " + number(quietPeak) + " idle -> " + number(crashPeak) + " on impact");
+
+    settle(fast, 0.0f, 1.0f, 1.0f);
+    report("the master volume mutes the whole mix",
+           synth.lastPeak() < 1e-6f, "peak " + number(synth.lastPeak()));
+
+    // The real startup path, on the silent backend, so this needs no sound card.
+    Audio audio;
+    const bool started = audio.init(true);
+    report("the audio device starts and stops cleanly", started,
+           started ? "silent (null) backend opened" : "device init failed");
+    audio.shutdown();
+  }
+
   std::printf("%s (%d failure%s)\n", failures == 0 ? "PASSED" : "FAILED", failures,
               failures == 1 ? "" : "s");
   return failures == 0 ? 0 : 1;
@@ -902,6 +980,13 @@ int runGame(const AppConfig& config) {
   Input input;
   input.init(window);
 
+  // Audio is a nicety, not a requirement: with no device the game still runs,
+  // it just runs silently.
+  Audio audio;
+  if (!audio.init()) {
+    std::fprintf(stderr, "[app] no audio device available; running silently.\n");
+  }
+
   double previousTime = glfwGetTime();
   double accumulator = 0.0;
   float previousImpact = 0.0f;
@@ -930,16 +1015,34 @@ int runGame(const AppConfig& config) {
     }
     if (steps >= sim::kMaxSteps) accumulator = 0.0;  // drop the backlog, stay real-time
 
+    // --- Audio: what the mixer should be doing this frame ------------------
+    AudioState sound;
+    sound.speed = bike.speed();
+    sound.speedMax = bike::kMaxSpeed;
+    sound.grounded = !bike.airborne();
+    sound.tucked = bike.tucked();
+    audio.update(sound);
+
     // --- Feedback ---------------------------------------------------------
     const float impact = bike.lastLandingImpact();
     if (impact > 3.0f && std::abs(impact - previousImpact) > 0.25f) {
       chase.addShake(math::clamp(impact / 26.0f, 0.0f, 0.8f));
+      const float hit = math::clamp01(impact / 14.0f);
+      audio.play(impact > 8.0f ? Sfx::kLandingHard : Sfx::kLandingSoft, hit);
+      if (impact > 6.0f) audio.play(Sfx::kSpring, hit);
     }
     previousImpact = impact;
 
     // A crash is one big hit, not a run of small ones.
-    if (bike.crashed() && !wasCrashed) chase.addShake(0.9f);
+    if (bike.crashed() && !wasCrashed) {
+      chase.addShake(0.9f);
+      audio.play(Sfx::kCrash, 1.0f);
+    }
     wasCrashed = bike.crashed();
+
+    // Reset is the one menu-like action this milestone has, so it carries the
+    // UI click; the menus themselves arrive in M6b.
+    if (bikeInput.reset) audio.play(Sfx::kUiClick, 0.7f);
 
     chase.update(bike, frameDt);
 
@@ -1005,6 +1108,7 @@ int runGame(const AppConfig& config) {
   terrainMesh.destroy();
   hud.shutdown();
   renderer.shutdown();
+  audio.shutdown();
 
   glfwDestroyWindow(window);
   glfwTerminate();

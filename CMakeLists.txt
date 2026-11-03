@@ -58,6 +58,7 @@ set(TRAILS_SOURCES
   src/bike/bike.cpp
   src/camera/chase_camera.cpp
   src/input/input.cpp
+  src/audio/audio.cpp
   src/app/app.cpp
 )
 
@@ -75,7 +76,10 @@ add_executable(Trails main.cpp ${TRAILS_SOURCES})
 add_library(TrailsSelfTest SHARED ${TRAILS_SOURCES})
 
 foreach(target Trails TrailsSelfTest)
-  target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_include_directories(${target} PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniaudio"
+  )
   target_link_libraries(${target} PRIVATE glfw glm::glm opengl32)
 
   if(MSVC)
