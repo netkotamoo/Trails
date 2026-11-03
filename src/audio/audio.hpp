@@ -87,6 +87,7 @@ class AudioSynth {
   float lpMid_ = 0.1f;     // ~800 Hz
   float lpDull_ = 0.025f;  // ~200 Hz
   float lpAmbient_ = 0.06f;
+  float hpTire_ = 0.967f;  // ~250 Hz: keeps the tyre out of the mud
 
   // Continuous layers.
   float windA_ = 0.0f, windB_ = 0.0f;    // left, two low-pass stages
@@ -94,7 +95,9 @@ class AudioSynth {
   float gust_ = 0.0f;
   float gustVel_ = 0.0f;
   float tirePrev_ = 0.0f, tireHp_ = 0.0f, tireLp_ = 0.0f;
-  float rollPhase_ = 0.0f;
+  float surface_ = 0.0f, surfaceVel_ = 0.0f;
+  float chainPrev_ = 0.0f, chainHp_ = 0.0f, chainLp_ = 0.0f;
+  float chainPhase_ = 0.0f, chainTick_ = 0.0f;
   float ambA_ = 0.0f, ambB_ = 0.0f;
   float chirpTimer_ = 2.0f;
 
