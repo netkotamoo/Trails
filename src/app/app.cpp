@@ -28,11 +28,6 @@
 namespace trails {
 namespace {
 
-/** A little way down the flat trailhead staging area, pointing downhill. */
-glm::vec3 spawnPoint() {
-  return glm::vec3(0.0f, 0.0f, park::kTrailheadZ + 26.0f);
-}
-
 void glfwErrorCallback(int code, const char* description) {
   std::fprintf(stderr, "[glfw] error %d: %s\n", code, description);
 }
@@ -169,8 +164,9 @@ void drawHud(Hud& hud, const Bike& bike, const std::vector<HudPopup>& popups, in
 // ---------------------------------------------------------------------------
 int runSelfTest() {
   int failures = 0;
-  const auto report = [&failures](const char* label, bool ok, const std::string& detail) {
-    std::printf("  [%s] %-56s %s\n", ok ? "ok  " : "FAIL", label, detail.c_str());
+  const auto report = [&failures](const std::string& label, bool ok,
+                                  const std::string& detail) {
+    std::printf("  [%s] %-56s %s\n", ok ? "ok  " : "FAIL", label.c_str(), detail.c_str());
     if (!ok) ++failures;
   };
 
@@ -214,7 +210,7 @@ int runSelfTest() {
   const float restHeight = Bike::restHeightAboveGround();
   {
     Bike bike;
-    bike.reset(spawnPoint(), 0.0f);
+    bike.reset(terrain::spawnPoint(), 0.0f);
     for (int i = 0; i < 600; ++i) bike.step(BikeInput{}, sim::kFixedDt);  // 5 s
     const float groundY = terrain::height(bike.position().x, bike.position().z);
     const float clearance = bike.position().y - groundY;
@@ -226,7 +222,7 @@ int runSelfTest() {
   // --- Riding --------------------------------------------------------------
   {
     Bike bike;
-    bike.reset(spawnPoint(), 0.0f);
+    bike.reset(terrain::spawnPoint(), 0.0f);
     BikeInput input;
     input.throttle = 1.0f;
 
@@ -239,7 +235,7 @@ int runSelfTest() {
       peakSpeed = std::max(peakSpeed, bike.speed());
     }
 
-    const float downhill = bike.position().z - spawnPoint().z;
+    const float downhill = bike.position().z - terrain::spawnPoint().z;
     report("pedalling accelerates the bike down the hill",
            bike.speed() > 8.0f && downhill > 25.0f,
            "speed " + number(bike.speed()) + " m/s, travelled " + number(downhill) + " m");
@@ -252,7 +248,7 @@ int runSelfTest() {
   // --- Steering and lean ---------------------------------------------------
   {
     Bike bike;
-    bike.reset(spawnPoint(), 0.0f);
+    bike.reset(terrain::spawnPoint(), 0.0f);
     BikeInput drive;
     drive.throttle = 1.0f;
     for (int i = 0; i < 240; ++i) bike.step(drive, sim::kFixedDt);  // 2 s to get rolling
@@ -283,7 +279,7 @@ int runSelfTest() {
   // --- Reset ---------------------------------------------------------------
   {
     Bike bike;
-    bike.reset(spawnPoint(), 0.0f);
+    bike.reset(terrain::spawnPoint(), 0.0f);
     BikeInput drive;
     drive.throttle = 1.0f;
     for (int i = 0; i < 480; ++i) bike.step(drive, sim::kFixedDt);
@@ -291,7 +287,7 @@ int runSelfTest() {
     respawn.reset = true;
     bike.step(respawn, sim::kFixedDt);
     report("a reset puts the bike back on the trailhead",
-           std::abs(bike.position().z - spawnPoint().z) < 0.01f && bike.speed() < 0.01f,
+           std::abs(bike.position().z - terrain::spawnPoint().z) < 0.01f && bike.speed() < 0.01f,
            "z " + number(bike.position().z) + " m, speed " + number(bike.speed()) + " m/s");
   }
 
@@ -349,7 +345,7 @@ int runSelfTest() {
   // so the axis checks below can share it.
   const auto jumpWith = [](const BikeInput& air) {
     Bike bike;
-    bike.reset(spawnPoint(), 0.0f);
+    bike.reset(terrain::spawnPoint(), 0.0f);
     for (int i = 0; i < 120; ++i) bike.step(BikeInput{}, sim::kFixedDt);  // settle
     BikeInput charge;
     charge.preload = true;
@@ -363,7 +359,7 @@ int runSelfTest() {
   // --- Milestone 3: the preload jump ---------------------------------------
   {
     Bike bike;
-    bike.reset(spawnPoint(), 0.0f);
+    bike.reset(terrain::spawnPoint(), 0.0f);
     for (int i = 0; i < 120; ++i) bike.step(BikeInput{}, sim::kFixedDt);
 
     BikeInput charge;
@@ -421,7 +417,7 @@ int runSelfTest() {
   {
     const auto run = [](bool tucked) {
       Bike bike;
-      bike.reset(spawnPoint(), 0.0f);
+      bike.reset(terrain::spawnPoint(), 0.0f);
       BikeInput input;
       input.throttle = 1.0f;
       input.tuck = tucked;
@@ -442,7 +438,7 @@ int runSelfTest() {
   // --- Milestone 3: crash, tumble, respawn ---------------------------------
   {
     Bike bike;
-    bike.reset(spawnPoint(), 0.0f);
+    bike.reset(terrain::spawnPoint(), 0.0f);
     for (int i = 0; i < 120; ++i) bike.step(BikeInput{}, sim::kFixedDt);
 
     BikeInput charge;
@@ -475,7 +471,7 @@ int runSelfTest() {
     }
     const float respawnDelay = respawnStep >= 0 ? respawnStep * sim::kFixedDt : 0.0f;
     report("the tumble runs its course then respawns at the trailhead",
-           respawnStep >= 0 && std::abs(bike.position().z - spawnPoint().z) < 0.01f &&
+           respawnStep >= 0 && std::abs(bike.position().z - terrain::spawnPoint().z) < 0.01f &&
                respawnDelay > bike::kTumbleDuration &&
                respawnDelay < bike::kRespawnDelay + 0.1f,
            "respawn " + number(respawnDelay) + " s after the crash, z " +
@@ -491,7 +487,7 @@ int runSelfTest() {
     // spinning" was.
     {
       Bike probe;
-      probe.reset(spawnPoint(), 0.0f);
+      probe.reset(terrain::spawnPoint(), 0.0f);
       for (int i = 0; i < 120; ++i) probe.step(BikeInput{}, sim::kFixedDt);
       for (int i = 0; i < 40; ++i) probe.step(charge, sim::kFixedDt);
       probe.step(BikeInput{}, sim::kFixedDt);
@@ -578,7 +574,7 @@ int runSelfTest() {
     const auto runJump = [](const BikeInput& air, int airHold) {
       JumpRun run;
       Bike& bike = run.bike;
-      bike.reset(spawnPoint(), 0.0f);
+      bike.reset(terrain::spawnPoint(), 0.0f);
       BikeInput drive;
       drive.throttle = 1.0f;
       for (int i = 0; i < 3600 && bike.position().z < park::kJumpStartZ; ++i) {
@@ -684,7 +680,7 @@ int runSelfTest() {
     // too narrow to hit is the same bug as no flip at all.
     const auto flipLands = [&](float sign, float hold) {
       Bike probe;
-      probe.reset(spawnPoint(), 0.0f);
+      probe.reset(terrain::spawnPoint(), 0.0f);
       BikeInput drive;
       drive.throttle = 1.0f;
       for (int i = 0; i < 3600 && probe.position().z < park::kJumpStartZ; ++i) {
@@ -755,7 +751,7 @@ int runSelfTest() {
     // --- Milestone 4: the chain -------------------------------------------------
     {
       Bike bike;
-      bike.reset(spawnPoint(), 0.0f);
+      bike.reset(terrain::spawnPoint(), 0.0f);
       hop(bike, whip, 38);
       const int afterFirst = bike.comboMultiplier();
       const int scoreFirst = bike.score();
@@ -782,7 +778,7 @@ int runSelfTest() {
     // --- Milestone 4: a crash costs the trick, not the score -----------------
     {
       Bike bike;
-      bike.reset(spawnPoint(), 0.0f);
+      bike.reset(terrain::spawnPoint(), 0.0f);
       hop(bike, whip, 38);  // earn and bank a little first
       const int banked = bike.score();
 
@@ -790,7 +786,7 @@ int runSelfTest() {
       // exact state the Milestone 3 crash check starts from. reset() abandons
       // whatever was in the air but deliberately keeps the session score, which
       // is what the rest of this check is about.
-      bike.reset(spawnPoint(), 0.0f);
+      bike.reset(terrain::spawnPoint(), 0.0f);
 
       // Now repeat the Milestone 3 crash, exactly: settle on the flat, charge
       // the springs, release, then hold the whip until the bike goes down. That
@@ -941,41 +937,111 @@ int runSelfTest() {
     tuning::setLevel(tuning::Level::kHarsh);  // the shipped feel for anything after
   }
 
-  // --- Milestone 6b: the playground map ------------------------------------
+  // --- Milestone 5: the two authored tracks ---------------------------------
   {
-    terrain::setMap(terrain::MapId::kPlayground);
+    // The menu's PLAYGROUND is the slopestyle park and its TIME TRIAL is the
+    // downhill park. Both arrive as baked height fields carried inside the
+    // binary, so these checks are about the bake surviving the trip in - and
+    // about the field behaving like ground once it is there, which is the part
+    // the physics depends on.
+    const auto checkPark = [&report](terrain::MapId id) {
+      terrain::setMap(id);
+      const std::string name = terrain::mapName(id);
 
-    bool flat = true;
-    for (int i = 0; i < 25; ++i) {
-      const float x = -900.0f + 75.0f * static_cast<float>(i % 5);
-      const float z = -900.0f + 75.0f * static_cast<float>(i / 5);
-      if (std::abs(terrain::height(x, z)) > 0.001f) flat = false;
+      report(name + " comes out of the binary intact", terrain::mapReady(),
+             terrain::mapSummary());
+
+      MeshData surface;
+      terrain::buildMesh(surface);
+      report(name + " builds a surface mesh to draw",
+             surface.indices.size() >= 6 && !surface.vertices.empty(),
+             integer(static_cast<int>(surface.indices.size() / 3)) + " triangles");
+
+      float lowest = 1e30f;
+      float highest = -1e30f;
+      for (const Vertex& vertex : surface.vertices) {
+        lowest = std::min(lowest, vertex.position.y);
+        highest = std::max(highest, vertex.position.y);
+      }
+      report(name + " has real relief, not a flat pad", highest - lowest > 5.0f,
+             "lowest " + number(lowest) + " m, highest " + number(highest) + " m");
+
+      // One colour across the whole map would mean the painted colour grid did
+      // not survive the bake; both parks are hand-painted, so they never are.
+      const glm::vec3 first = surface.vertices[0].color;
+      bool painted = false;
+      for (size_t i = 1; i < surface.vertices.size(); ++i) {
+        const glm::vec3 c = surface.vertices[i].color;
+        if (std::abs(c.r - first.r) + std::abs(c.g - first.g) + std::abs(c.b - first.b) >
+            0.001f) {
+          painted = true;
+          break;
+        }
+      }
+      report(name + " keeps the colours it was painted with", painted,
+             integer(static_cast<int>(surface.vertices.size())) + " painted vertices");
+
+      MeshData scenery;
+      terrain::buildDecoration(scenery);
+      report(name + " brings its trees and boulders along",
+             scenery.indices.size() >= 3 && scenery.indices.size() % 3 == 0,
+             integer(static_cast<int>(scenery.indices.size() / 3)) + " scenery triangles");
+
+      const glm::vec3 spawn = terrain::spawnPoint();
+      report(name + " puts the rider down on its own ground",
+             std::abs(spawn.y - terrain::height(spawn.x, spawn.z)) < 0.01f,
+             "start " + number(spawn.x) + ", " + number(spawn.z) + " at " +
+                 number(spawn.y) + " m");
+
+      // The wheels only ever see height(), so a ray straight down has to agree
+      // with it - including across the wooden features, where the field has
+      // steps in it.
+      bool agrees = true;
+      bool alwaysHits = true;
+      for (int i = 0; i < 64; ++i) {
+        const float x = spawn.x - 30.0f + 0.95f * static_cast<float>(i);
+        const float z = spawn.z + 2.0f * static_cast<float>(i);
+        const float h = terrain::height(x, z);
+        const terrain::RayHit hit = terrain::raycast(glm::vec3(x, h + 30.0f, z),
+                                                     glm::vec3(0.0f, -1.0f, 0.0f), 120.0f);
+        if (!hit.hit) {
+          alwaysHits = false;
+        } else if (std::abs(hit.point.y - h) > 0.05f) {
+          agrees = false;
+        }
+      }
+      report(name + " answers a wheel ray with its own ground", alwaysHits && agrees,
+             "64 samples along the fall line");
+
+      return spawn;
+    };
+
+    const glm::vec3 slopestyleStart = checkPark(terrain::MapId::kSlopestyle);
+    const glm::vec3 downhillStart = checkPark(terrain::MapId::kDownhill);
+
+    report("the two parks start their riders in different places",
+           glm::distance(slopestyleStart, downhillStart) > 10.0f,
+           "playground " + number(slopestyleStart.x) + ", " + number(slopestyleStart.z) +
+               "; time trial " + number(downhillStart.x) + ", " + number(downhillStart.z));
+
+    // Swapping worlds is just setMap(), so the two tracks have to be genuinely
+    // different ground rather than the same hill wearing a different label.
+    float biggestGap = 0.0f;
+    for (int i = 0; i < 5; ++i) {
+      const float p = -60.0f + 30.0f * static_cast<float>(i);
+      terrain::setMap(terrain::MapId::kSlopestyle);
+      const float playground = terrain::height(p, p);
+      terrain::setMap(terrain::MapId::kDownhill);
+      biggestGap = std::max(biggestGap, std::abs(playground - terrain::height(p, p)));
     }
-    report("the playground pad is dead flat, in every direction", flat,
-           "25 samples across 1.8 km");
+    report("the two parks are different worlds, not one hill twice", biggestGap > 1.0f,
+           "biggest difference " + number(biggestGap) + " m over 5 points");
 
-    const glm::vec3 up = terrain::normal(123.0f, -456.0f);
-    report("the playground surface normal points straight up", up.y > 0.999f,
-           "n.y " + number(up.y));
-
-    MeshData pad;
-    terrain::buildMesh(pad);
-    report("the playground builds a mesh to draw",
-           pad.indices.size() >= 6 && !pad.vertices.empty(),
-           integer(static_cast<int>(pad.indices.size() / 3)) + " triangles");
-
-    const terrain::RayHit hit = terrain::raycast(glm::vec3(500.0f, 40.0f, -700.0f),
-                                                 glm::vec3(0.0f, -1.0f, 0.0f), 200.0f);
-    report("a wheel ray never misses the playground pad",
-           hit.hit && std::abs(hit.point.y) < 0.05f,
-           hit.hit ? "hit at y " + number(hit.point.y) + " m" : "no hit in 200 m");
-
-    // Selecting the time trial back must restore the sculpted hill: the drawn
-    // mesh and the wheel rays are answered from the same selection.
-    terrain::setMap(terrain::MapId::kTimeTrial);
+    // And the hillside the physics was tuned on is still there to be asked for.
+    terrain::setMap(terrain::MapId::kHill);
     const float topY = terrain::height(0.0f, park::kTrailheadZ);
     const float bottomY = terrain::height(0.0f, park::kFinishZ);
-    report("switching back to the time trial restores the sculpted hill",
+    report("the hillside the physics was tuned on is still selectable",
            bottomY < topY - 40.0f,
            "top " + number(topY) + " m -> bottom " + number(bottomY) + " m");
   }
@@ -1040,23 +1106,28 @@ int runGame(const AppConfig& config) {
     return 1;
   }
 
-  // One mesh object serves every map: upload() reallocates its buffers, so
-  // swapping worlds is just "build the other mesh into the same place". The
-  // rendered ground and the bike's wheel raycasts both read terrain::height(),
-  // and setMap() moves them together, so they can never disagree.
+  // One pair of mesh objects serves every map: upload() reallocates their
+  // buffers, so swapping worlds is just "build the other meshes into the same
+  // place". The rendered ground and the bike's wheel raycasts both read
+  // terrain::height(), and setMap() moves them together, so they can never
+  // disagree. The scenery is drawn but never ridden on.
   Mesh terrainMesh;
-  const auto loadTerrain = [&terrainMesh](terrain::MapId id) {
+  Mesh sceneryMesh;
+  const auto loadTerrain = [&](terrain::MapId id) {
     terrain::setMap(id);
     MeshData data;
     terrain::buildMesh(data);
+    const size_t surfaceTriangles = data.indices.size() / 3;
     terrainMesh.upload(data);
+    data.clear();
+    terrain::buildDecoration(data);
+    const size_t sceneryTriangles = data.indices.size() / 3;
+    sceneryMesh.upload(data);
+    std::printf("[app] %s: %s\n", terrain::mapName(id), terrain::mapSummary().c_str());
+    std::printf("[app] %zu ground triangles, %zu scenery triangles\n", surfaceTriangles,
+                sceneryTriangles);
   };
-  {
-    MeshData data;
-    terrain::buildMesh(data);
-    std::printf("[app] terrain mesh: %zu triangles\n", data.indices.size() / 3);
-    terrainMesh.upload(data);
-  }
+  loadTerrain(terrain::map());
 
   Mesh bikeFrameMesh;
   Mesh bikeRiderMesh;
@@ -1074,7 +1145,7 @@ int runGame(const AppConfig& config) {
   }
 
   Bike bike;
-  bike.reset(spawnPoint(), 0.0f);
+  bike.reset(terrain::spawnPoint(), 0.0f);
 
   ChaseCamera chase;
   chase.reset(bike);
@@ -1106,7 +1177,7 @@ int runGame(const AppConfig& config) {
    * by "start", "restart" and every map swap.
    */
   const auto placeAtStart = [&]() {
-    bike.reset(spawnPoint(), 0.0f);
+    bike.reset(terrain::spawnPoint(), terrain::spawnYaw());
     chase.reset(bike);
     popups.clear();
     previousImpact = 0.0f;
@@ -1123,8 +1194,10 @@ int runGame(const AppConfig& config) {
   const auto applyAction = [&](MenuAction action) {
     switch (action) {
       case MenuAction::kPlay: {
-        const terrain::MapId id = ui.pendingMap == 1 ? terrain::MapId::kPlayground
-                                                     : terrain::MapId::kTimeTrial;
+        // The menu's PLAYGROUND is the slopestyle park and its TIME TRIAL is
+        // the downhill park.
+        const terrain::MapId id = ui.pendingMap == 1 ? terrain::MapId::kDownhill
+                                                     : terrain::MapId::kSlopestyle;
         loadTerrain(id);
         ui.mapName = terrain::mapName(id);
         ui.loadingTotal = ui::kLoadingSeconds;
@@ -1269,6 +1342,7 @@ int runGame(const AppConfig& config) {
 
     renderer.beginShadowPass(bike.position());
     renderer.drawShadowCaster(terrainMesh, identity);
+    renderer.drawShadowCaster(sceneryMesh, identity);
     renderer.drawShadowCaster(bikeFrameMesh, bikeModel);
     renderer.drawShadowCaster(bikeWheelMesh, rearWheelModel);
     renderer.drawShadowCaster(bikeWheelMesh, frontWheelModel);
@@ -1280,6 +1354,7 @@ int runGame(const AppConfig& config) {
         static_cast<float>(framebufferWidth) / static_cast<float>(framebufferHeight);
     renderer.beginFrame(chase.view(aspect));
     renderer.drawMesh(terrainMesh, identity);
+    renderer.drawMesh(sceneryMesh, identity);
     renderer.drawMesh(bikeFrameMesh, bikeModel, riderAlpha);
     renderer.drawMesh(bikeRiderMesh, riderModel, riderAlpha);
     renderer.drawMesh(bikeWheelMesh, rearWheelModel, riderAlpha);
@@ -1319,6 +1394,7 @@ int runGame(const AppConfig& config) {
   bikeWheelMesh.destroy();
   bikeRiderMesh.destroy();
   bikeFrameMesh.destroy();
+  sceneryMesh.destroy();
   terrainMesh.destroy();
   hud.shutdown();
   renderer.shutdown();

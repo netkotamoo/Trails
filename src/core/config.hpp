@@ -52,15 +52,6 @@ inline constexpr float kJumpLength   = kJumpRampLen + kJumpTableLen + kJumpLandL
 inline constexpr float kJumpEndZ     = kJumpStartZ + kJumpLength;
 }  // namespace park
 
-// --- Milestone 6b: the placeholder playground --------------------------------
-// Until the real bike-park track arrives, "Playground" is one endless flat pad.
-// There is no shape to read speed from on a flat surface, so the pad is laid
-// out as a checker with a little grain: the eye needs something to run past.
-namespace playground {
-inline constexpr float kHalfSize = 1920.0f;  // 3840 m across - effectively endless
-inline constexpr int   kGrid     = 192;      // 20 m cells, so the ground has scale
-}  // namespace playground
-
 // --- Milestone 6b: menus and screens ----------------------------------------
 namespace ui {
 /** How long the loading card is held while a map is swapped in, in seconds. */

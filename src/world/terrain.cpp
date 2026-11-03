@@ -1,9 +1,15 @@
 #include "world/terrain.hpp"
 
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
 
 #include "core/config.hpp"
 #include "core/math_utils.hpp"
+#include "world/map_blob.hpp"
+#include "world/map_data.hpp"
 
 namespace trails::terrain {
 namespace {
@@ -15,7 +21,7 @@ using math::smoothstep;
 using math::valueNoise;
 
 /** The live selection. Everything below reads it; nothing else writes it. */
-MapId g_map = MapId::kTimeTrial;
+MapId g_map = MapId::kHill;
 
 /**
  * How much of the sculpted table-top applies at (x, z): 1 on the deck, falling
@@ -91,46 +97,203 @@ float rawHeight(float x, float z) {
   return h;
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 5: the two authored tracks.
+//
+// Each park is a baked height field (the layout is in map_data.hpp): one height
+// and one colour per grid cell for the ridable surface, plus the scenery as a
+// triangle soup that is drawn but never ridden on. The file is decoded out of
+// the binary the first time its park is selected and kept for the rest of the
+// run - swapping maps is then free.
+// ---------------------------------------------------------------------------
+
+struct BakedMap {
+  bool attempted = false;  // a failed decode is not retried on every query
+  bool loaded = false;
+  int gridX = 0;
+  int gridZ = 0;
+  float originX = 0.0f;
+  float originZ = 0.0f;
+  float stepX = 1.0f;
+  float stepZ = 1.0f;
+  float spawnX = 0.0f;
+  float spawnZ = 0.0f;
+  float spawnYaw = 0.0f;
+  float minHeight = 0.0f;
+  float maxHeight = 0.0f;
+  std::vector<float> heights;                     // gridX * gridZ, metres
+  std::vector<unsigned char> colors;              // gridX * gridZ * 3, sRGB
+  std::vector<mapfmt::DecorationVertex> scenery;  // three vertices per triangle
+};
+
+// The baked file is little-endian, which is what every platform this ships on
+// uses, so these just read it back without any swapping.
+uint32_t readU32(const unsigned char* p) {
+  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+         (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+float readF32(const unsigned char* p) {
+  const uint32_t bits = readU32(p);
+  float value = 0.0f;
+  std::memcpy(&value, &bits, sizeof(value));
+  return value;
+}
+
+int16_t readI16(const unsigned char* p) {
+  return static_cast<int16_t>(static_cast<uint16_t>(p[0]) |
+                              (static_cast<uint16_t>(p[1]) << 8));
+}
+
+int hexDigit(char c) { return (c <= '9') ? (c - '0') : ((c | 0x20) - 'a' + 10); }
+
 /**
- * The playground pad: dead flat, and large enough that no rider on earth will
- * reach the edge - which is what "infinite" means in practice here.
- *
- * A flat surface with one colour would give the eye nothing to judge speed by,
- * so it is laid out as a checker of dirt tones with a little grain on top. The
- * squares are the whole visual cue that the bike is moving.
+ * Turns one embedded file into a map. Anything unexpected - a wrong magic, a
+ * truncated file - comes back with `loaded` false, which the self-test reports
+ * on rather than letting the game quietly draw an empty world.
  */
-void buildFlatMesh(MeshData& out) {
-  const int n = playground::kGrid;
-  const int nv = n + 1;
-  const float half = playground::kHalfSize;
-  const float step = (half * 2.0f) / static_cast<float>(n);
+BakedMap decodeBaked(const mapblob::Blob& blob) {
+  BakedMap out;
 
-  const glm::vec3 padA = math::hexToLinear(0x6d6152);
-  const glm::vec3 padB = math::hexToLinear(0x7d7059);
+  std::vector<unsigned char> bytes(static_cast<size_t>(blob.bytes));
+  size_t written = 0;
+  for (int chunk = 0; chunk < blob.chunkCount; ++chunk) {
+    const char* text = blob.chunks[chunk];
+    for (size_t i = 0; text[i] != '\0' && written < bytes.size(); i += 2) {
+      bytes[written++] =
+          static_cast<unsigned char>((hexDigit(text[i]) << 4) | hexDigit(text[i + 1]));
+    }
+  }
+  if (written < sizeof(mapfmt::Header)) return out;
+  if (std::memcmp(bytes.data(), mapfmt::kMagic, sizeof(mapfmt::kMagic)) != 0) return out;
 
+  const unsigned char* p = bytes.data() + sizeof(mapfmt::kMagic);
+  out.gridX = static_cast<int>(readU32(p)); p += 4;
+  out.gridZ = static_cast<int>(readU32(p)); p += 4;
+  out.originX = readF32(p); p += 4;
+  out.originZ = readF32(p); p += 4;
+  out.stepX = readF32(p); p += 4;
+  out.stepZ = readF32(p); p += 4;
+  out.spawnX = readF32(p); p += 4;
+  out.spawnZ = readF32(p); p += 4;
+  out.spawnYaw = readF32(p); p += 4;
+  const uint32_t sceneryVertices = readU32(p); p += 4;
+
+  if (out.gridX < 2 || out.gridZ < 2 || out.stepX <= 0.0f || out.stepZ <= 0.0f) {
+    return out;
+  }
+
+  const size_t cells = static_cast<size_t>(out.gridX) * static_cast<size_t>(out.gridZ);
+  const size_t needed = sizeof(mapfmt::Header) + cells * 2 + cells * 3 +
+                        static_cast<size_t>(sceneryVertices) * sizeof(mapfmt::DecorationVertex);
+  if (bytes.size() < needed) return out;
+
+  out.heights.resize(cells);
+  out.colors.resize(cells * 3);
+  out.minHeight = 1e30f;
+  out.maxHeight = -1e30f;
+  for (size_t i = 0; i < cells; ++i) {
+    const float h = static_cast<float>(readI16(p + i * 2)) / mapfmt::kHeightScale;
+    out.heights[i] = h;
+    if (h < out.minHeight) out.minHeight = h;
+    if (h > out.maxHeight) out.maxHeight = h;
+  }
+  p += cells * 2;
+
+  std::memcpy(out.colors.data(), p, cells * 3);
+  p += cells * 3;
+
+  out.scenery.resize(sceneryVertices);
+  if (sceneryVertices > 0) {
+    std::memcpy(out.scenery.data(), p,
+                static_cast<size_t>(sceneryVertices) * sizeof(mapfmt::DecorationVertex));
+  }
+
+  out.loaded = true;
+  return out;
+}
+
+/** The two parks, decoded on first use and then kept for the rest of the run. */
+BakedMap& baked(MapId id) {
+  static BakedMap slopestyle;
+  static BakedMap downhill;
+  BakedMap& map = (id == MapId::kDownhill) ? downhill : slopestyle;
+  if (!map.attempted) {
+    mapblob::Blob blob = (id == MapId::kDownhill) ? mapblob::downhill() : mapblob::slopestyle();
+    BakedMap decoded = decodeBaked(blob);
+    decoded.attempted = true;
+    map = std::move(decoded);
+  }
+  return map;
+}
+
+/**
+ * Bilinear sample of a baked field, clamped to the grid.
+ *
+ * Interpolating between the four surrounding cells is not a nicety. The wheel
+ * rays read whatever this returns, and nearest-cell sampling would put a 0.4 -
+ * 0.8 m staircase under them - and a wheel crossing a step is precisely what
+ * launches the bike. Clamping means a rider who leaves the map keeps riding on
+ * the last row of ground instead of dropping out of the world.
+ */
+float sampleBaked(const BakedMap& map, float x, float z) {
+  if (!map.loaded) return 0.0f;
+
+  const float fx =
+      math::clamp((x - map.originX) / map.stepX, 0.0f, static_cast<float>(map.gridX - 1));
+  const float fz =
+      math::clamp((z - map.originZ) / map.stepZ, 0.0f, static_cast<float>(map.gridZ - 1));
+  const int ix = static_cast<int>(fx);
+  const int iz = static_cast<int>(fz);
+  const int ix1 = (ix + 1 < map.gridX) ? ix + 1 : ix;
+  const int iz1 = (iz + 1 < map.gridZ) ? iz + 1 : iz;
+  const float tx = fx - static_cast<float>(ix);
+  const float tz = fz - static_cast<float>(iz);
+
+  const size_t row0 = static_cast<size_t>(iz) * static_cast<size_t>(map.gridX);
+  const size_t row1 = static_cast<size_t>(iz1) * static_cast<size_t>(map.gridX);
+  const float h00 = map.heights[row0 + ix];
+  const float h10 = map.heights[row0 + ix1];
+  const float h01 = map.heights[row1 + ix];
+  const float h11 = map.heights[row1 + ix1];
+  return lerp(lerp(h00, h10, tx), lerp(h01, h11, tx), tz);
+}
+
+/** The map's colours are authored sRGB, as every other colour in the project is. */
+glm::vec3 linearColor(const unsigned char* rgb) {
+  return math::srgbToLinear(glm::vec3(static_cast<float>(rgb[0]) / 255.0f,
+                                      static_cast<float>(rgb[1]) / 255.0f,
+                                      static_cast<float>(rgb[2]) / 255.0f));
+}
+
+void buildBakedMesh(const BakedMap& map, MeshData& out) {
   out.clear();
-  out.vertices.resize(static_cast<size_t>(nv) * static_cast<size_t>(nv));
-  out.indices.reserve(static_cast<size_t>(n) * static_cast<size_t>(n) * 6);
+  if (!map.loaded) return;
 
-  for (int iz = 0; iz < nv; ++iz) {
-    const float z = -half + step * static_cast<float>(iz);
-    for (int ix = 0; ix < nv; ++ix) {
-      const float x = -half + step * static_cast<float>(ix);
-      const float grain = valueNoise(x * 0.013f, z * 0.013f) * 0.5f + 0.5f;
-      glm::vec3 c = (((ix + iz) & 1) == 0) ? padA : padB;
-      c *= 0.90f + 0.14f * grain;
-      out.vertices[static_cast<size_t>(iz) * nv + ix] = {glm::vec3(x, 0.0f, z), c};
+  const int nx = map.gridX;
+  const int nz = map.gridZ;
+  out.vertices.resize(static_cast<size_t>(nx) * static_cast<size_t>(nz));
+  out.indices.reserve(static_cast<size_t>(nx - 1) * static_cast<size_t>(nz - 1) * 6);
+
+  for (int iz = 0; iz < nz; ++iz) {
+    for (int ix = 0; ix < nx; ++ix) {
+      const size_t i = static_cast<size_t>(iz) * static_cast<size_t>(nx) +
+                       static_cast<size_t>(ix);
+      out.vertices[i] = {glm::vec3(map.originX + map.stepX * static_cast<float>(ix),
+                                   map.heights[i],
+                                   map.originZ + map.stepZ * static_cast<float>(iz)),
+                         linearColor(&map.colors[i * 3])};
     }
   }
 
   // Counter-clockwise seen from above so the faces point up, exactly as the
   // hillside mesh is wound.
-  for (int iz = 0; iz < n; ++iz) {
-    for (int ix = 0; ix < n; ++ix) {
-      const uint32_t a = static_cast<uint32_t>(iz) * nv + ix;
-      const uint32_t b = static_cast<uint32_t>(iz) * nv + ix + 1;
-      const uint32_t c = static_cast<uint32_t>(iz + 1) * nv + ix + 1;
-      const uint32_t d = static_cast<uint32_t>(iz + 1) * nv + ix;
+  for (int iz = 0; iz + 1 < nz; ++iz) {
+    for (int ix = 0; ix + 1 < nx; ++ix) {
+      const uint32_t a = static_cast<uint32_t>(iz) * nx + ix;
+      const uint32_t b = static_cast<uint32_t>(iz) * nx + ix + 1;
+      const uint32_t c = static_cast<uint32_t>(iz + 1) * nx + ix + 1;
+      const uint32_t d = static_cast<uint32_t>(iz + 1) * nx + ix;
 
       out.indices.push_back(a);
       out.indices.push_back(d);
@@ -142,6 +305,24 @@ void buildFlatMesh(MeshData& out) {
   }
 }
 
+/** The scenery arrives as a triangle soup, so its indices are just 0, 1, 2, ... */
+void buildBakedDecoration(const BakedMap& map, MeshData& out) {
+  out.clear();
+  if (!map.loaded) return;
+
+  const float scale = 1.0f / mapfmt::kDecorationScale;
+  out.vertices.reserve(map.scenery.size());
+  out.indices.reserve(map.scenery.size());
+  for (size_t i = 0; i < map.scenery.size(); ++i) {
+    const mapfmt::DecorationVertex& v = map.scenery[i];
+    out.vertices.push_back({glm::vec3(static_cast<float>(v.x) * scale,
+                                      static_cast<float>(v.y) * scale,
+                                      static_cast<float>(v.z) * scale),
+                            linearColor(&v.r)});
+    out.indices.push_back(static_cast<uint32_t>(i));
+  }
+}
+
 }  // namespace
 
 void setMap(MapId id) { g_map = id; }
@@ -149,11 +330,53 @@ void setMap(MapId id) { g_map = id; }
 MapId map() { return g_map; }
 
 const char* mapName(MapId id) {
-  return id == MapId::kPlayground ? "PLAYGROUND" : "TIME TRIAL";
+  switch (id) {
+    case MapId::kSlopestyle:
+      return "PLAYGROUND";
+    case MapId::kDownhill:
+      return "TIME TRIAL";
+    case MapId::kHill:
+      break;
+  }
+  return "HILLSIDE";
+}
+
+bool mapReady() { return g_map == MapId::kHill || baked(g_map).loaded; }
+
+std::string mapSummary() {
+  if (g_map == MapId::kHill) {
+    return "sculpted hillside, " + std::to_string(static_cast<int>(park::kTotalDrop)) +
+           " m of drop";
+  }
+
+  const BakedMap& map = baked(g_map);
+  if (!map.loaded) return "baked map failed to load";
+
+  char buffer[160];
+  std::snprintf(buffer, sizeof(buffer), "%d x %d grid at %.2f m, %.1f m of relief, %d scenery vertices",
+                map.gridX, map.gridZ, static_cast<double>(map.stepX),
+                static_cast<double>(map.maxHeight - map.minHeight),
+                static_cast<int>(map.scenery.size()));
+  return std::string(buffer);
+}
+
+glm::vec3 spawnPoint() {
+  float x = 0.0f;
+  float z = park::kTrailheadZ + 26.0f;  // a little way down the hillside's staging area
+  if (g_map != MapId::kHill) {
+    const BakedMap& map = baked(g_map);
+    x = map.spawnX;
+    z = map.spawnZ;
+  }
+  return glm::vec3(x, height(x, z), z);
+}
+
+float spawnYaw() {
+  return g_map == MapId::kHill ? 0.0f : baked(g_map).spawnYaw;
 }
 
 float height(float x, float z) {
-  if (g_map == MapId::kPlayground) return 0.0f;  // the pad has no shape at all
+  if (g_map != MapId::kHill) return sampleBaked(baked(g_map), x, z);
 
   const float t = clamp01((z + park::kLength * 0.5f) / park::kLength);
   const float raw = rawHeight(x, z);
@@ -222,8 +445,8 @@ RayHit raycast(const glm::vec3& origin, const glm::vec3& direction, float maxDis
 }
 
 void buildMesh(MeshData& out) {
-  if (g_map == MapId::kPlayground) {
-    buildFlatMesh(out);
+  if (g_map != MapId::kHill) {
+    buildBakedMesh(baked(g_map), out);
     return;
   }
 
@@ -283,6 +506,14 @@ void buildMesh(MeshData& out) {
       out.indices.push_back(b);
     }
   }
+}
+
+void buildDecoration(MeshData& out) {
+  if (g_map == MapId::kHill) {
+    out.clear();  // the hillside has no scenery, only the sculpted jump
+    return;
+  }
+  buildBakedDecoration(baked(g_map), out);
 }
 
 }  // namespace trails::terrain
