@@ -240,8 +240,15 @@ void Bike::updateOrientation(const BikeInput& input, float dt) {
       if (delta.w < 0.0f) delta = -delta;  // always take the short way round
       const float angle = glm::angle(delta);
       if (angle > 1e-4f) {
-        targetOmega +=
-            glm::axis(delta) * (angle * bike::kAirLevelRate * (1.0f - demand));
+        // `delta` is measured in the chassis' own frame - it is the rotation
+        // that would square the bike up if it were applied locally - but
+        // `targetOmega` is a world-space rate, added to whatever the player
+        // asked for and then integrated about the world axes. The axis has to
+        // be carried into the world before it goes in, or the bike is pushed
+        // about an axis that is only correct while it is already level: after
+        // a flip the "correction" argued with the flip instead of ending it.
+        targetOmega += (orientation_ * glm::axis(delta)) *
+                       (angle * bike::kAirLevelRate * (1.0f - demand));
       }
     }
 
@@ -377,7 +384,7 @@ void Bike::stepTumble(float dt) {
 
   const glm::quat tumble =
       glm::angleAxis(tumbleSpin_ * dt, tumbleAxis_) *
-      glm::angleAxis(bike::kTumbleYawSpin * dt, kWorldUp);
+      glm::angleAxis(tumbleSpin_ * bike::kTumbleTwistRatio * dt, kWorldUp);
   orientation_ = glm::normalize(tumble * orientation_);
 
   for (WheelState& w : wheels_) {
@@ -437,8 +444,13 @@ void Bike::raiseCompletedTricks() {
   }
 
   // A flip is a whole 360 about the chassis lateral axis. Anything short of
-  // that is not a flip at all - it just lands the rider on their head.
-  const int flips = static_cast<int>(std::abs(airPitchRot_) / (2.0f * kPi));
+  // that is not a flip at all - it just lands the rider on their head. The
+  // small tolerance is for the rotation the self-levelling finishes off: it
+  // closes on level asymptotically, so a flopped-and-squared bike stops a
+  // fraction of a degree shy of the full 360 (see tricks::kRotationTolerance).
+  const int flips = static_cast<int>((std::abs(airPitchRot_) +
+                                      tricks::kRotationTolerance) /
+                                     (2.0f * kPi));
   while (airFlipCount_ < flips) {
     ++airFlipCount_;
     TrickAward award;
@@ -451,7 +463,9 @@ void Bike::raiseCompletedTricks() {
   }
 
   // ...and a spin is a whole 360 of yaw.
-  const int spins = static_cast<int>(std::abs(airYawRot_) / (2.0f * kPi));
+  const int spins = static_cast<int>((std::abs(airYawRot_) +
+                                      tricks::kRotationTolerance) /
+                                     (2.0f * kPi));
   while (airSpinCount_ < spins) {
     ++airSpinCount_;
     TrickAward award;

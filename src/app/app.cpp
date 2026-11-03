@@ -474,6 +474,35 @@ int runSelfTest() {
                number(bike.position().z) + " m");
     report("the crashed rider fades out before the respawn",
            lowestAlpha < 0.05f, "lowest alpha " + number(lowestAlpha));
+
+    // A rider who has already gone down must come to rest, not keep turning on
+    // the spot. The end-over-end spin was scrubbed by the dirt, but the twist
+    // rode at a fixed rate of its own for the whole three seconds, so the bike
+    // flipped over once, landed - and then pirouetted on the ground at about
+    // 100 deg/s until it respawned. That is what "dying is buggy, you just keep
+    // spinning" was.
+    {
+      Bike probe;
+      probe.reset(spawnPoint(), 0.0f);
+      for (int i = 0; i < 120; ++i) probe.step(BikeInput{}, sim::kFixedDt);
+      for (int i = 0; i < 40; ++i) probe.step(charge, sim::kFixedDt);
+      probe.step(BikeInput{}, sim::kFixedDt);
+      bool wentDown = false;
+      for (int i = 0; i < 600 && !wentDown; ++i) {
+        probe.step(whip, sim::kFixedDt);
+        wentDown = probe.crashed();
+      }
+      // Let the flop and the slide play out, then measure what is left.
+      for (int i = 0; i < 240; ++i) probe.step(BikeInput{}, sim::kFixedDt);
+      const glm::quat settled = probe.orientation();
+      for (int i = 0; i < 24; ++i) probe.step(BikeInput{}, sim::kFixedDt);
+      const float turned = glm::angle(glm::normalize(glm::inverse(settled) *
+                                                     probe.orientation())) *
+                           180.0f / math::kPi;
+      report("the crashed bike settles instead of spinning on the spot",
+             wentDown && probe.crashed() && turned < 20.0f,
+             "turned " + number(turned) + " deg over the last 0.2 s of the tumble");
+    }
   }
 
   // --- Milestone 4: the sculpted test table-top ----------------------------
@@ -638,6 +667,56 @@ int runSelfTest() {
     report("a flip over the test jump registers",
            hasAward(flipped.bike, TrickAward::Kind::kFlip),
            "airborne " + number(flipped.airTime) + " s");
+
+    // A flip is only worth having if it can also be landed. Hold the pitch
+    // control from take-off and let it go as the bike comes round - which is
+    // what a player actually does - and the trick has to be scored and the
+    // rider still on the bike. Both directions are swept across the flight so
+    // the result is a window of release times, not one lucky frame: a window
+    // too narrow to hit is the same bug as no flip at all.
+    const auto flipLands = [&](float sign, float hold) {
+      Bike probe;
+      probe.reset(spawnPoint(), 0.0f);
+      BikeInput drive;
+      drive.throttle = 1.0f;
+      for (int i = 0; i < 3600 && probe.position().z < park::kJumpStartZ; ++i) {
+        probe.step(drive, sim::kFixedDt);
+      }
+      bool crashed = false;
+      int airSteps = 0;
+      for (int i = 0; i < 900; ++i) {
+        BikeInput step = drive;
+        if (probe.airborne()) {
+          ++airSteps;
+          step.pitch = (airSteps * sim::kFixedDt < hold) ? sign : 0.0f;
+        }
+        probe.step(step, sim::kFixedDt);
+        if (probe.crashed()) crashed = true;
+        if (probe.crashed() || (airSteps > 0 && !probe.airborne())) break;
+      }
+      int flips = 0;
+      for (int i = 0; i < probe.awardCount(); ++i) {
+        if (probe.award(i).kind == TrickAward::Kind::kFlip) ++flips;
+      }
+      return !crashed && flips > 0 && probe.score() > 0;
+    };
+    const auto flipWindow = [&](float sign) {
+      int landed = 0;
+      int total = 0;
+      for (float hold = 0.45f; hold <= 1.30f; hold += 0.05f) {
+        ++total;
+        if (flipLands(sign, hold)) ++landed;
+      }
+      return landed * 100 / total;
+    };
+    const int frontWindow = flipWindow(1.0f);
+    const int backWindow = flipWindow(-1.0f);
+    report("a front flip can be landed and scores, not just started",
+           frontWindow >= 50,
+           integer(frontWindow) + "% of release times through the flight land it");
+    report("a back flip can be landed and scores, not just started",
+           backWindow >= 50,
+           integer(backWindow) + "% of release times through the flight land it");
 
     const JumpRun spun = runJump(spin, 900);
     report("a spin over the test jump registers",

@@ -13,6 +13,7 @@ namespace {
 
 using math::clamp;
 using math::clamp01;
+using math::kPi;
 
 struct Pose {
   glm::vec3 position{0.0f};
@@ -20,17 +21,19 @@ struct Pose {
 };
 
 /** The pose the camera would sit at right now if it had no inertia at all. */
-Pose idealPose(const Bike& bike) {
+Pose idealPose(const Bike& bike, const glm::vec3& heading) {
   const glm::vec3 worldUp(0.0f, 1.0f, 0.0f);
 
-  // Heading is flattened so the camera does not nose-dive when the bike pitches.
-  glm::vec3 forward = bike.forward();
-  forward.y = 0.0f;
-  if (glm::dot(forward, forward) < 1e-6f) forward = glm::vec3(0.0f, 0.0f, 1.0f);
-  forward = glm::normalize(forward);
+  // The heading is already flat, so the camera sits level behind the rider and
+  // does not nose-dive when the bike pitches.
+  const glm::vec3 forward = heading;
 
   // A little of the bike's own up, so the horizon rolls on off-camber terrain.
-  const glm::vec3 up = glm::normalize(glm::mix(worldUp, bike.up(), 0.35f));
+  // Only while the bike is the right way up, though: half way through a flip
+  // its up points at the ground and blending that in rolled the whole horizon
+  // over with it.
+  const glm::vec3 up =
+      glm::normalize(glm::mix(worldUp, bike.up(), 0.35f * clamp01(bike.up().y)));
 
   Pose pose;
   pose.position =
@@ -57,7 +60,8 @@ Pose idealPose(const Bike& bike) {
 }  // namespace
 
 void ChaseCamera::reset(const Bike& bike) {
-  const Pose pose = idealPose(bike);
+  heading_ = flatHeading(bike, glm::vec3(0.0f, 0.0f, 1.0f));
+  const Pose pose = idealPose(bike, heading_);
   position_ = pose.position;
   lookTarget_ = pose.lookTarget;
   fov_ = camera::kFovBase;
@@ -65,10 +69,41 @@ void ChaseCamera::reset(const Bike& bike) {
   shakeTime_ = 0.0f;
 }
 
+glm::vec3 ChaseCamera::flatHeading(const Bike& bike, const glm::vec3& fallback) const {
+  // Where the rider is actually going, which is the one direction that stays
+  // put when the chassis is busy flipping or tumbling.
+  const glm::vec3 travel(bike.velocity().x, 0.0f, bike.velocity().z);
+  if (glm::dot(travel, travel) > 4.0f) return glm::normalize(travel);
+
+  // Too slow to read a direction off the velocity: use where the bike is
+  // pointing, but only while it is the right way up. That is what keeps a
+  // crash - which zeroes the velocity and then rolls the bike over - from
+  // dragging the camera round with it.
+  if (!bike.crashed() && bike.up().y > 0.5f) {
+    const glm::vec3 pointed(bike.forward().x, 0.0f, bike.forward().z);
+    if (glm::dot(pointed, pointed) > 1e-4f) return glm::normalize(pointed);
+  }
+  return fallback;
+}
+
 void ChaseCamera::update(const Bike& bike, float dt) {
   if (dt <= 0.0f) return;
 
-  const Pose pose = idealPose(bike);
+  // Ease the heading onto the new one, taking the short way round, so a flip or
+  // a crash can never snap the camera through the rider's own back.
+  {
+    const glm::vec3 desired = flatHeading(bike, heading_);
+    const float from = std::atan2(heading_.x, heading_.z);
+    const float to = std::atan2(desired.x, desired.z);
+    float turn = to - from;
+    while (turn > kPi) turn -= 2.0f * kPi;
+    while (turn < -kPi) turn += 2.0f * kPi;
+    const float maxTurn = camera::kHeadingRate * dt;
+    const float angle = from + clamp(turn, -maxTurn, maxTurn);
+    heading_ = glm::vec3(std::sin(angle), 0.0f, std::cos(angle));
+  }
+
+  const Pose pose = idealPose(bike, heading_);
   position_ = math::damp(position_, pose.position, camera::kPosLag, dt);
   // The aim point responds a touch faster, so the rider stays framed in corners.
   lookTarget_ = math::damp(lookTarget_, pose.lookTarget, camera::kPosLag * 1.4f, dt);

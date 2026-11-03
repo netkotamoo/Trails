@@ -111,7 +111,7 @@ inline constexpr float kGripHighSpeed = 4.5f;
 // rate takes to reach full authority). One full flip, one full spin and a big
 // whip are all comfortably reachable; a double is not, which is what keeps the
 // risk and reward of the bigger tricks reserved for bigger features.
-inline constexpr float kAirPitchRate  = 6.0f;   // rad/s, nose down (+) / up (-)
+inline constexpr float kAirPitchRate  = 7.5f;   // rad/s, nose down (+) / up (-)
 inline constexpr float kAirRollRate   = 4.6f;   // rad/s, whip / barrel roll
 // Tuned against the test jump. A flat spin keeps the wheels down, so unlike a
 // flip it lands on the first touchdown: the whole rotation has to fit inside the
@@ -122,7 +122,7 @@ inline constexpr float kAirRollRate   = 4.6f;   // rad/s, whip / barrel roll
 // they were told to rotate at.
 inline constexpr float kAirYawRate    = 7.2f;   // rad/s, flat spin
 inline constexpr float kAirControlRate = 6.5f;  // 1/s, how fast the rates are reached
-inline constexpr float kAirLevelRate  = 1.8f;   // 1/s, gentle self-levelling, hands off
+inline constexpr float kAirLevelRate  = 4.5f;   // 1/s, hands-off self-levelling
 /** Mid-air demand ignored below this, so a settling axis does not auto-flip the bike. */
 inline constexpr float kAirPitchDeadzone = 0.25f;
 
@@ -165,7 +165,15 @@ inline constexpr float kTumbleDuration = 2.0f;  // s of scripted tumbling motion
 inline constexpr float kFadeDuration   = 1.0f;  // s of fading out after that
 inline constexpr float kRespawnDelay   = kTumbleDuration + kFadeDuration;
 inline constexpr float kTumbleSpin     = 6.4f;  // rad/s end-over-end
-inline constexpr float kTumbleYawSpin  = 1.7f;  // rad/s added twist
+/**
+ * How much twist (yaw about world up) rides along with the end-over-end rate.
+ *
+ * Deliberately a fraction of the tumble spin rather than a rate of its own: the
+ * dirt only ever scrubbed the end-over-end spin, so a constant twist kept the
+ * crashed bike pirouetting on the spot at about 100 deg/s for the whole three
+ * seconds until it respawned. Tied to the spin, the twist dies with it.
+ */
+inline constexpr float kTumbleTwistRatio = 0.27f;
 }  // namespace bike
 
 // --- Milestone 4: tricks and scoring -----------------------------------------
@@ -183,6 +191,17 @@ inline constexpr float kWhipPointsPerDeg = 2.8f;
 inline constexpr int   kFlipPoints       = 1000;
 /** A complete 360 of yaw. */
 inline constexpr int   kSpinPoints       = 450;
+/**
+ * Slack on the "a whole 360" test, in radians (a bit over 12 deg).
+ *
+ * The hands-off self-levelling squares the bike up for the rider on the way
+ * down, and it approaches level asymptotically - so a flip the assist finishes
+ * for you parks a fraction of a degree short of a full turn and would otherwise
+ * pay nothing, which is exactly the "I flipped it and got nothing" complaint.
+ * Well inside the 45 deg the landing itself forgives, so it can never turn a
+ * three-quarter rotation into a scored flip.
+ */
+inline constexpr float kRotationTolerance = 0.21f;
 /** Clean landings chain the multiplier up: 1x, 2x, 3x ... capped here. */
 inline constexpr int   kMaxMultiplier    = 5;
 /** How long a combo survives without another clean landing that banks points. */
@@ -200,6 +219,13 @@ inline constexpr float kHeight        = 2.15f;
 inline constexpr float kLookAhead     = 7.0f;
 inline constexpr float kLookHeight    = 1.1f;
 inline constexpr float kPosLag        = 7.5f;   // 1/s exponential smoothing
+/**
+ * How fast the camera's heading swings round to follow the rider, in rad/s.
+ * Fast enough to lead a full-lock corner, slow enough that a 180 deg reversal
+ * (a flip past vertical, or a bike that lands pointing back up the hill) eases
+ * round instead of snapping through the rider.
+ */
+inline constexpr float kHeadingRate   = 6.0f;
 inline constexpr float kFovBase       = 60.0f;
 inline constexpr float kFovSpeedGain  = 13.0f;  // extra degrees at top speed
 inline constexpr float kShakeDecay    = 6.0f;
