@@ -121,12 +121,12 @@ inline constexpr float kPitchInertia  = 26.0f;   // kg*m^2 about the axle line
 // force, and above it the force drops as power/velocity. This is what makes the
 // bike leap off the line but visibly run out of grunt by 80 km/h instead of
 // accelerating at the same rate all the way to the cap.
-inline constexpr float kPedalForce    = 1000.0f; // N at the contact patch (low end)
-inline constexpr float kPedalPower    = 12000.0f;// W, sustained power at the tyre
+inline constexpr float kPedalForce    = 520.0f;  // N at the contact patch (low end)
+inline constexpr float kPedalPower    = 9500.0f; // W, sustained power at the tyre
 inline constexpr float kPedalCrossover = kPedalPower / kPedalForce;  // m/s, force->power
-inline constexpr float kBrakeForce    = 2400.0f;
-inline constexpr float kRollResist    = 10.0f;   // N per m/s of forward speed
-inline constexpr float kAirDrag       = 0.50f;   // N per (m/s)^2
+inline constexpr float kBrakeForce    = 2600.0f;
+inline constexpr float kRollResist    = 11.0f;   // N per m/s of forward speed
+inline constexpr float kAirDrag       = 0.55f;   // N per (m/s)^2
 inline constexpr float kMaxSteerRate  = 2.7f;    // rad/s at low speed
 inline constexpr float kMinSteerRate  = 0.85f;   // rad/s at top speed
 inline constexpr float kLeanMax       = 0.72f;   // rad, full lean-in
@@ -139,11 +139,11 @@ inline constexpr float kPitchRate     = 13.0f;   // 1/s, pitch offset responsive
 inline constexpr float kPitchDamping  = 0.72f;   // damping ratio of that spring
 inline constexpr float kPitchClamp    = 0.24f;   // rad, never more than this
 // Tyre grip against sideways slide, in 1/s of lateral velocity killed.
-inline constexpr float kGripLowSpeed  = 18.0f;
-inline constexpr float kGripHighSpeed = 8.0f;
+inline constexpr float kGripLowSpeed  = 26.0f;
+inline constexpr float kGripHighSpeed = 12.0f;
 /** Clamp on the lateral velocity fed to the grip model, in m/s. Higher means
  *  big slides scrub off harder instead of skating across the dirt. */
-inline constexpr float kGripSideClamp = 18.0f;
+inline constexpr float kGripSideClamp = 22.0f;
 
 // --- Steep ground -----------------------------------------------------------
 // A tyre can only put power down and hold a line up to a certain grade; past
@@ -191,9 +191,9 @@ inline constexpr float kAirPitchDeadzone = 0.25f;
 // Preload jump: hold to squash the springs, release to pop. The release is an
 // impulse rather than a modelled spring rebound - it is far easier to make
 // repeatable at 15 or 30 m/s, which is what "feels good" needs.
-inline constexpr float kPreloadAccel     = 12.0f;   // m/s^2 pushed into the ground
+inline constexpr float kPreloadAccel     = 9.0f;    // m/s^2 pushed into the ground
 inline constexpr float kPreloadChargeTime = 0.30f;  // s to a full charge
-inline constexpr float kJumpSpeed        = 4.6f;    // m/s of pop at full charge
+inline constexpr float kJumpSpeed        = 4.5f;    // m/s of pop at full charge
 inline constexpr float kMinJumpCharge    = 0.05f;   // ignore taps shorter than this
 
 // Tuck: rider gets low, so less drag and a higher terminal speed.
