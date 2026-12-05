@@ -675,7 +675,10 @@ void Bike::step(const BikeInput& input, float dt) {
   }
   if (preloadHeld_ && !input.preload) {
     if (!airborne_ && preloadCharge_ >= bike::kMinJumpCharge) {
+      // Up for the pop, and forward along the ground for the reach: the hop
+      // carries over a gap rather than dropping back down where it started.
       velocity_ += groundUp * (bike::kJumpSpeed * preloadCharge_);
+      velocity_ += groundFwd * (bike::kJumpForward * preloadCharge_);
     }
     preloadCharge_ = 0.0f;
   }

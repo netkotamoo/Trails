@@ -199,6 +199,10 @@ inline constexpr float kAirPitchDeadzone = 0.25f;
 inline constexpr float kPreloadAccel     = 9.0f;    // m/s^2 pushed into the ground
 inline constexpr float kPreloadChargeTime = 0.30f;  // s to a full charge
 inline constexpr float kJumpSpeed        = 4.7f;    // m/s of pop at full charge
+/** Forward push along the ground on release, in m/s at full charge. This is a
+ *  bunny hop, not a pogo: it extends how far a jump carries without asking for
+ *  a taller pop, so gaps are cleared with reach rather than raw height. */
+inline constexpr float kJumpForward      = 2.2f;    // m/s of forward push
 inline constexpr float kMinJumpCharge    = 0.05f;   // ignore taps shorter than this
 
 // Tuck: rider gets low, so less drag and a higher terminal speed.
@@ -287,12 +291,12 @@ inline constexpr float kPosLag        = 7.5f;   // 1/s exponential smoothing
  * round instead of snapping through the rider.
  */
 inline constexpr float kHeadingRate   = 6.0f;
-inline constexpr float kFovBase       = 60.0f;
-inline constexpr float kFovSpeedGain  = 22.0f;  // extra degrees at top speed
-/** Forward speed (m/s) above which the FOV starts widening. 11.1 m/s = 40 km/h,
- *  so below that the view stays tight and the speed reads as real effort; above
- *  it the lens opens up to sell the pace. */
-inline constexpr float kFovSpeedStart = 11.1f;
+inline constexpr float kFovBase       = 57.0f;  // the tight, "zoomed" look at low speed
+inline constexpr float kFovSpeedGain  = 23.0f;  // extra degrees at top speed
+/** Forward speed (m/s) above which the FOV starts widening. 3 m/s = about
+ *  10 km/h, so crawling or rolling slowly keeps the tight base lens ("zoom"),
+ *  and by 30 km/h the view is already noticeably wider. */
+inline constexpr float kFovSpeedStart = 3.0f;
 inline constexpr float kShakeDecay    = 6.0f;
 }  // namespace camera
 
