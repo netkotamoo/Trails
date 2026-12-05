@@ -233,6 +233,23 @@ void Hud::pushQuad(float x, float y, float width, float height, float u0, float 
   vertices_.push_back(d);
 }
 
+void Hud::pushTriangle(float ax, float ay, float bx, float by, float cx, float cy,
+                       const glm::vec4& color) {
+  const auto toClip = [this](float x, float y) {
+    return glm::vec2((x / static_cast<float>(width_)) * 2.0f - 1.0f,
+                     1.0f - (y / static_cast<float>(height_)) * 2.0f);
+  };
+  const float u = (static_cast<float>((kSolidCell % kAtlasCols) * kCell) +
+                   static_cast<float>(kCell) * 0.5f) /
+                  static_cast<float>(kAtlasWidth);
+  const float v = (static_cast<float>((kSolidCell / kAtlasCols) * kCell) +
+                   static_cast<float>(kCell) * 0.5f) /
+                  static_cast<float>(kAtlasHeight);
+  vertices_.push_back({toClip(ax, ay), {u, v}, color});
+  vertices_.push_back({toClip(bx, by), {u, v}, color});
+  vertices_.push_back({toClip(cx, cy), {u, v}, color});
+}
+
 void Hud::pushGlyph(float x, float y, float scale, int glyph, const glm::vec4& color) {
   const float cellX = static_cast<float>((glyph % kAtlasCols) * kCell);
   const float cellY = static_cast<float>((glyph / kAtlasCols) * kCell);
@@ -251,6 +268,24 @@ void Hud::rect(float x, float y, float width, float height, const glm::vec4& col
   pushQuad(x, y, width, height, (cellX + kInset) / kAtlasWidth,
            (cellY + kInset) / kAtlasHeight, (cellX + kCell - kInset) / kAtlasWidth,
            (cellY + kCell - kInset) / kAtlasHeight, color);
+}
+
+void Hud::triangle(float ax, float ay, float bx, float by, float cx, float cy,
+                   const glm::vec4& color) {
+  pushTriangle(ax, ay, bx, by, cx, cy, color);
+}
+
+void Hud::circle(float centerX, float centerY, float radius, const glm::vec4& color) {
+  constexpr int kSegments = 20;
+  constexpr float kPi = 3.14159265358979323846f;
+  for (int i = 0; i < kSegments; ++i) {
+    const float a0 = (2.0f * kPi * static_cast<float>(i)) / kSegments;
+    const float a1 = (2.0f * kPi * static_cast<float>(i + 1)) / kSegments;
+    pushTriangle(centerX, centerY, centerX + std::cos(a0) * radius,
+                 centerY + std::sin(a0) * radius,
+                 centerX + std::cos(a1) * radius,
+                 centerY + std::sin(a1) * radius, color);
+  }
 }
 
 void Hud::text(float x, float y, float scale, const glm::vec4& color,

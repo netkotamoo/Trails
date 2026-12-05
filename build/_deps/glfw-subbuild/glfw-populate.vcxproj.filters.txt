@@ -1,0 +1,44 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="17.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <CustomBuild Include="C:\Users\Netko Tamo\Documents\Trails\build\_deps\glfw-subbuild\CMakeFiles\3ba75873b2d8b51db22dfae3849bd0be\glfw-populate-mkdir.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+    <CustomBuild Include="C:\Users\Netko Tamo\Documents\Trails\build\_deps\glfw-subbuild\CMakeFiles\3ba75873b2d8b51db22dfae3849bd0be\glfw-populate-download.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+    <CustomBuild Include="C:\Users\Netko Tamo\Documents\Trails\build\_deps\glfw-subbuild\CMakeFiles\3ba75873b2d8b51db22dfae3849bd0be\glfw-populate-update.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+    <CustomBuild Include="C:\Users\Netko Tamo\Documents\Trails\build\_deps\glfw-subbuild\CMakeFiles\3ba75873b2d8b51db22dfae3849bd0be\glfw-populate-patch.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+    <CustomBuild Include="C:\Users\Netko Tamo\Documents\Trails\build\_deps\glfw-subbuild\CMakeFiles\3ba75873b2d8b51db22dfae3849bd0be\glfw-populate-configure.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+    <CustomBuild Include="C:\Users\Netko Tamo\Documents\Trails\build\_deps\glfw-subbuild\CMakeFiles\3ba75873b2d8b51db22dfae3849bd0be\glfw-populate-build.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+    <CustomBuild Include="C:\Users\Netko Tamo\Documents\Trails\build\_deps\glfw-subbuild\CMakeFiles\3ba75873b2d8b51db22dfae3849bd0be\glfw-populate-install.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+    <CustomBuild Include="C:\Users\Netko Tamo\Documents\Trails\build\_deps\glfw-subbuild\CMakeFiles\3ba75873b2d8b51db22dfae3849bd0be\glfw-populate-test.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+    <CustomBuild Include="C:\Users\Netko Tamo\Documents\Trails\build\_deps\glfw-subbuild\CMakeFiles\2255e0dabca080c333fd7d726a91b4cf\glfw-populate-complete.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+    <CustomBuild Include="C:\Users\Netko Tamo\Documents\Trails\build\_deps\glfw-subbuild\CMakeFiles\42833e9161c199246f3ed76ea98cabf5\glfw-populate.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+    <CustomBuild Include="C:\Users\Netko Tamo\Documents\Trails\build\_deps\glfw-subbuild\CMakeLists.txt" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="C:\Users\Netko Tamo\Documents\Trails\build\_deps\glfw-subbuild\CMakeFiles\glfw-populate" />
+  </ItemGroup>
+  <ItemGroup>
+    <Filter Include="CMake Rules">
+      <UniqueIdentifier>{CB05AEFA-8771-3C4A-B703-1A66044C1AF0}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+</Project>

@@ -1,0 +1,18 @@
+bake_map: C:\Users\Netko Tamo\Documents\Trails\TRAILS_Slopestyle_Bike_Park.obj -> C:\Users\Netko Tamo\Documents\Trails\assets\slopestyle.map
+  object Slopestyle_Park_Surface                        418200 triangles  DRIVABLE
+  object 3D_Wooden_Wallrides_Kickers_And_Bridges         11052 triangles  DRIVABLE
+  object Stacked_Limestone_Boulders                      12240 triangles  scenery
+  object Topographic_Pedestal_Walls                       3682 triangles  scenery
+  object Perimeter_Fence_And_Markers                       324 triangles  scenery
+  object Park_Perimeter_Trees                            13660 triangles  scenery
+  332895 vertices, 459158 faces
+  surface grid: 411 x 511
+  origin (-80.000, -105.000), step (0.3902, 0.4118) m
+  wooden ramps lifted onto the grid: 2222 cells
+  grid coverage: 210021 of 210021 cells came from the surface directly
+  surface height range: 0.000 .. 26.377 m
+  scenery: 89718 vertices (29906 triangles)
+  no trailhead in the file - starting on the highest dirt
+  spawn (27.71, -86.06) at 26.38 m, ground ahead 13.40 / behind 24.86, yaw 0 deg
+wrote C:\Users\Netko Tamo\Documents\Trails\assets\slopestyle.map: 1.77 MB
+PASSED

@@ -1,0 +1,13 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="17.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <CustomBuild Include="C:\Users\Netko Tamo\Documents\Trails\build\CMakeFiles\afa2328dac125b2b493cfd0597531d5d\generate.stamp.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+  </ItemGroup>
+  <ItemGroup>
+    <Filter Include="CMake Rules">
+      <UniqueIdentifier>{FB7F1BA0-02CD-397A-BBF2-EAC331F2E235}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+</Project>

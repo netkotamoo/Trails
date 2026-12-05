@@ -1,0 +1,18 @@
+M5: the two authored tracks replace the placeholder pad
+
+The menu's PLAYGROUND and TIME TRIAL now load the slopestyle and downhill
+bike parks the user authored, instead of a flat checkerboard and the
+procedural hillside.
+
+Both parks are baked offline from their OBJ sources into a compact binary
+(the height grid the physics already raycasts against, plus per-vertex
+colour and a triangle soup for the scenery) and then embedded straight into
+the binary as hex string literals, so there is no asset folder to lose.
+
+The wooden features in the slopestyle park are rasterised onto the same
+height grid with highest-surface-wins, which makes the kickers, bridges and
+ramps genuinely rideable without touching a line of physics code. Trees,
+boulders and marker posts are drawn but never ridden on.
+
+The procedural hillside survives as an off-menu map so every check the
+physics was tuned against still runs. 69 checks, 0 failures.

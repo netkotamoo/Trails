@@ -1,0 +1,72 @@
+Trails self-test (built Nov  3 2026 20:04:24)
+  [ok  ] quatFromBasis builds a proper (non-mirrored) rotation    w = 1.000
+  [ok  ] terrain descends from trailhead to finish                top -4.421 m -> bottom -50.515 m
+  [ok  ] a long downward raycast never tunnels through the ground 64 samples
+  [ok  ] raycast contact point agrees with terrain::height()      64 samples
+  [ok  ] the bike settles on the ground instead of sinking or floating clearance 1.068 m, expected 1.068 m
+  [ok  ] pedalling accelerates the bike down the hill             speed 25.945 m/s, travelled 159.597 m
+  [ok  ] the bike never sinks through the terrain while riding    worst clearance 1.014 m
+  [ok  ] speed respects the arcade cap                            peak 30.000 m/s
+  [ok  ] a right-hand steer input turns the bike to its right     yaw -1.043 rad, heading.x -0.831
+  [ok  ] the bike leans into the turn                             lean 0.646 rad
+  [ok  ] a reset puts the bike back on the trailhead              z -184.000 m, speed 0.000 m/s
+  [ok  ] a tidy landing is judged clean                           up 0.15 rad, heading 0.10 rad, impact 3.0 m/s
+  [ok  ] brushing the ground slowly can never crash               heading 1.40 rad and spin 9.0 rad/s, both at 2.5 m/s
+  [ok  ] lifting more than 45 deg off the surface crashes (factor 1) up 1.20 rad
+  [ok  ] landing sideways at speed crashes (factor 2)             heading 1.40 rad at 6.0 m/s
+  [ok  ] slamming in too hard crashes (factor 3a)                 impact 12.0 m/s
+  [ok  ] still spinning hard when the wheels touch crashes (factor 3b) spin 9.0 rad/s at 6.0 m/s
+  [ok  ] holding preload charges the jump to full                 charge 1.000
+  [ok  ] releasing a charged preload pops the bike off the ground peak 3.217 m, rest height 1.068 m
+  [ok  ] mid-air pitch control tips the bike over                 up swung 1.966 rad
+  [ok  ] mid-air roll control whips the bike over                 up swung 1.196 rad
+  [ok  ] mid-air spin control yaws the bike flat                  heading swung 1.882 rad
+  [ok  ] tucking raises the speed the bike can hold               tucked 32.360 m/s vs upright 30.000 m/s
+  [ok  ] landing sideways is called a crash                       after 1.308 s
+  [ok  ] the tumble runs its course then respawns at the trailhead respawn 2.992 s after the crash, z -184.000 m
+  [ok  ] the crashed rider fades out before the respawn           lowest alpha 0.008
+  [ok  ] the crashed bike settles instead of spinning on the spot turned 0.001 deg over the last 0.2 s of the tumble
+  [ok  ] the test table-top stands proud of the hillside          deck 1.443 m above the unbuilt hill
+  [ok  ] the kicker rises into a take-off lip                     lift rises 0.524 m over the last 2 m
+  [ok  ] the lip carries the whole riding width, not just the centre line off-centre rise 0.525 m
+  [ok  ] a run down the fall line takes the test jump             airborne 1.517 s at 27.329 m/s, left the ground at z -73.922 (foot is -74.000) climbing -12.225 m/s
+  [ok  ] the jump can be cleared with the hands off the air controls rode away clean
+  [ok  ] a flip over the test jump registers                      airborne 1.558 s
+  [ok  ] a front flip can be landed and scores, not just started  77% of release times through the flight land it
+  [ok  ] a back flip can be landed and scores, not just started   61% of release times through the flight land it
+  [ok  ] a spin over the test jump registers                      airborne 1.525 s, heading swept -563.706 deg, peak 7.197 rad/s over 183 air frames (183 commanded, 0.000 s airborne at entry), went down
+  [ok  ] a whip over the test jump registers                      airborne 1.517 s
+  [ok  ] a clean landing banks the trick and clears the pending points score 126, pending 0, landed clean
+  [ok  ] the first clean landing steps the combo up to x2         combo x2
+  [ok  ] chaining two clean landings builds the combo             x2 then x3, score 126 -> 378
+  [ok  ] the best combo of the session is remembered              best x3
+  [ok  ] the combo lapses back to x1 once the window runs out     combo x1 after 6.000 s parked
+  [ok  ] a crash throws the pending trick away but never the banked score crashed after 1.308 s, pending peaked at 756, now 0, score 126 (banked 126)
+  [ok  ] the wind and tyres get louder as the bike speeds up      rms 0.004 standing still -> 0.098 at 25 m/s
+  [ok  ] the mix stays inside full scale and never produces a NaN peak 0.362
+  [ok  ] the tyre roll drops out when the wheels leave the ground rms 0.098 on the dirt -> 0.091 in the air
+  [ok  ] a crash is heard over an otherwise silent bike           peak 0.000 idle -> 0.836 on impact
+  [ok  ] the master volume mutes the whole mix                    peak 0.000
+  [ok  ] the audio device starts and stops cleanly                silent (null) backend opened
+  [ok  ] the harsh grade is byte for byte the tuning the game shipped with up 0.785 rad, impact 9.500 m/s
+  [ok  ] each easier grade is at least as forgiving, threshold by threshold up 0.785 -> 0.950 -> 1.200 rad
+  [ok  ] the difficulty setting actually changes a landing's verdict 1.00 rad lean: harsh -> crash, assisted -> clean
+  [ok  ] PLAYGROUND comes out of the binary intact                411 x 511 grid at 0.39 m, 26.4 m of relief, 89718 scenery vertices
+  [ok  ] PLAYGROUND builds a surface mesh to draw                 418200 triangles
+  [ok  ] PLAYGROUND has real relief, not a flat pad               lowest 0.000 m, highest 26.379 m
+  [ok  ] PLAYGROUND keeps the colours it was painted with         210021 painted vertices
+  [ok  ] PLAYGROUND brings its trees and boulders along           29906 scenery triangles
+  [ok  ] PLAYGROUND puts the rider down on its own ground         start 27.707, -86.059 at 26.379 m
+  [ok  ] PLAYGROUND answers a wheel ray with its own ground       64 samples along the fall line
+  [ok  ] TIME TRIAL comes out of the binary intact                401 x 526 grid at 0.80 m, 94.4 m of relief, 117834 scenery vertices
+  [ok  ] TIME TRIAL builds a surface mesh to draw                 420000 triangles
+  [ok  ] TIME TRIAL has real relief, not a flat pad               lowest -28.531 m, highest 65.855 m
+  [ok  ] TIME TRIAL keeps the colours it was painted with         210926 painted vertices
+  [ok  ] TIME TRIAL brings its trees and boulders along           39278 scenery triangles
+  [ok  ] TIME TRIAL puts the rider down on its own ground         start -8.222, -177.074 at 62.190 m
+  [ok  ] TIME TRIAL answers a wheel ray with its own ground       64 samples along the fall line
+  [ok  ] the two parks start their riders in different places     playground 27.707, -86.059; time trial -8.222, -177.074
+  [ok  ] the two parks are different worlds, not one hill twice   biggest difference 29.329 m over 5 points
+  [ok  ] the hillside the physics was tuned on is still selectable top -4.421 m -> bottom -50.515 m
+PASSED (0 failures)
+selftest return code: 0

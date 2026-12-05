@@ -28,10 +28,21 @@ glm::vec3 MeshBuilder::toWorld(const glm::vec3& p) const {
 
 void MeshBuilder::addTriangle(const glm::vec3& a, const glm::vec3& b,
                               const glm::vec3& c, const glm::vec3& color) {
+  const glm::vec3 wa = toWorld(a);
+  const glm::vec3 wb = toWorld(b);
+  const glm::vec3 wc = toWorld(c);
+
+  // Face normal straight off the winding (CCW seen from outside), which is how
+  // every primitive here is built. The bike, rider and props therefore light
+  // just as they did with the old screen-space derivative.
+  glm::vec3 n = glm::cross(wb - wa, wc - wa);
+  const float len = glm::length(n);
+  n = len > 1e-9f ? n / len : glm::vec3(0.0f, 1.0f, 0.0f);
+
   const uint32_t base = static_cast<uint32_t>(data_.vertices.size());
-  data_.vertices.push_back({toWorld(a), color});
-  data_.vertices.push_back({toWorld(b), color});
-  data_.vertices.push_back({toWorld(c), color});
+  data_.vertices.push_back({wa, n, color});
+  data_.vertices.push_back({wb, n, color});
+  data_.vertices.push_back({wc, n, color});
   data_.indices.push_back(base);
   data_.indices.push_back(base + 1);
   data_.indices.push_back(base + 2);
@@ -192,6 +203,9 @@ void Mesh::upload(const MeshData& data, bool dynamic) {
   glEnableVertexAttribArray(1);
   glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex),
                         reinterpret_cast<const void*>(offsetof(Vertex, color)));
+  glEnableVertexAttribArray(2);
+  glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex),
+                        reinterpret_cast<const void*>(offsetof(Vertex, normal)));
 
   glBindVertexArray(0);
   indexCount_ = static_cast<GLsizei>(data.indices.size());

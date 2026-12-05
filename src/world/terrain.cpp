@@ -276,12 +276,30 @@ void buildBakedMesh(const BakedMap& map, MeshData& out) {
   out.indices.reserve(static_cast<size_t>(nx - 1) * static_cast<size_t>(nz - 1) * 6);
 
   for (int iz = 0; iz < nz; ++iz) {
+    const int izm = iz > 0 ? iz - 1 : iz;
+    const int izp = iz + 1 < nz ? iz + 1 : iz;
     for (int ix = 0; ix < nx; ++ix) {
+      const int ixm = ix > 0 ? ix - 1 : ix;
+      const int ixp = ix + 1 < nx ? ix + 1 : ix;
       const size_t i = static_cast<size_t>(iz) * static_cast<size_t>(nx) +
                        static_cast<size_t>(ix);
+
+      // Smooth normal from the height grid (central differences), so the
+      // hillside reads as one surface instead of a field of facets.
+      const float dhx =
+          (map.heights[static_cast<size_t>(iz) * nx + ixp] -
+           map.heights[static_cast<size_t>(iz) * nx + ixm]) /
+          (static_cast<float>(ixp - ixm) * map.stepX);
+      const float dhz =
+          (map.heights[static_cast<size_t>(izp) * nx + ix] -
+           map.heights[static_cast<size_t>(izm) * nx + ix]) /
+          (static_cast<float>(izp - izm) * map.stepZ);
+      const glm::vec3 n = glm::normalize(glm::vec3(-dhx, 1.0f, -dhz));
+
       out.vertices[i] = {glm::vec3(map.originX + map.stepX * static_cast<float>(ix),
                                    map.heights[i],
                                    map.originZ + map.stepZ * static_cast<float>(iz)),
+                         n,
                          linearColor(&map.colors[i * 3])};
     }
   }
@@ -311,16 +329,125 @@ void buildBakedDecoration(const BakedMap& map, MeshData& out) {
   if (!map.loaded) return;
 
   const float scale = 1.0f / mapfmt::kDecorationScale;
-  out.vertices.reserve(map.scenery.size());
-  out.indices.reserve(map.scenery.size());
-  for (size_t i = 0; i < map.scenery.size(); ++i) {
+  const size_t count = map.scenery.size();
+  out.vertices.resize(count);
+  out.indices.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
     const mapfmt::DecorationVertex& v = map.scenery[i];
-    out.vertices.push_back({glm::vec3(static_cast<float>(v.x) * scale,
-                                      static_cast<float>(v.y) * scale,
-                                      static_cast<float>(v.z) * scale),
-                            linearColor(&v.r)});
+    out.vertices[i] = {glm::vec3(static_cast<float>(v.x) * scale,
+                                 static_cast<float>(v.y) * scale,
+                                 static_cast<float>(v.z) * scale),
+                       glm::vec3(0.0f, 1.0f, 0.0f),
+                       linearColor(&v.r)};
     out.indices.push_back(static_cast<uint32_t>(i));
   }
+
+  // One face normal per triangle, three vertices at a time: the props are flat
+  // shaded exactly as before, just from a stored normal rather than a derivative.
+  for (size_t t = 0; t + 2 < count; t += 3) {
+    const glm::vec3& a = out.vertices[t].position;
+    const glm::vec3& b = out.vertices[t + 1].position;
+    const glm::vec3& c = out.vertices[t + 2].position;
+    glm::vec3 n = glm::cross(b - a, c - a);
+    const float len = glm::length(n);
+    n = len > 1e-9f ? n / len : glm::vec3(0.0f, 1.0f, 0.0f);
+    out.vertices[t].normal = n;
+    out.vertices[t + 1].normal = n;
+    out.vertices[t + 2].normal = n;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// R1: the derived track. A walk down the fall line from the spawn, steered by
+// the gradient, gives the shape of the descent; the cairns and the finish are
+// just stations along it. There is nothing authored to keep in step with the
+// maps - upload a new track and the markers move with it.
+// ---------------------------------------------------------------------------
+
+/** Is (x, z) safely inside the current map, this far in from the edge? */
+bool insideMapBounds(float x, float z, float margin) {
+  if (g_map == MapId::kHill) {
+    return std::abs(x) <= park::kWidth * 0.5f - margin &&
+           std::abs(z) <= park::kLength * 0.5f - margin;
+  }
+  const BakedMap& map = baked(g_map);
+  if (!map.loaded) return false;
+  return x >= map.originX + margin &&
+         x <= map.originX + static_cast<float>(map.gridX - 1) * map.stepX - margin &&
+         z >= map.originZ + margin &&
+         z <= map.originZ + static_cast<float>(map.gridZ - 1) * map.stepZ - margin;
+}
+
+TrackRoute deriveTrack() {
+  TrackRoute route;
+
+  const glm::vec3 spawn = spawnPoint();
+  const float startYaw = spawnYaw();
+  glm::vec3 heading(std::sin(startYaw), 0.0f, std::cos(startYaw));
+  if (glm::dot(heading, heading) < 1e-6f) heading = glm::vec3(0.0f, 0.0f, 1.0f);
+  heading = glm::normalize(heading);
+
+  // March down the fall line. The heading eases onto the steepest descent, so
+  // the path follows the shape of the hill instead of a straight line drawn
+  // across it. It stops at the edge of the map, or when the ground goes flat -
+  // which is the run-out, and therefore the bottom.
+  std::vector<glm::vec3> path;
+  path.push_back(spawn);
+  glm::vec3 p = spawn;
+  float travelled = 0.0f;
+  int flatSteps = 0;
+  while (travelled < track::kMaxLength && path.size() < 4096) {
+    const glm::vec3 n = normal(p.x, p.z);
+    // normal() is (-dh/dx, 1, -dh/dz), so its *horizontal* part already points
+    // the way the ground falls: the steepest descent is (n.x, 0, n.z), not its
+    // negation. (A ramp that drops toward +z has a normal that leans +z.)
+    glm::vec3 downhill(n.x, 0.0f, n.z);
+    const float steepness = glm::length(downhill);
+    if (steepness < 0.02f) {
+      if (++flatSteps > 12) break;  // the ground has levelled out: this is the end
+    } else {
+      flatSteps = 0;
+      heading = glm::normalize(glm::mix(heading, downhill / steepness, track::kWalkBlend));
+    }
+
+    const glm::vec3 next = p + heading * track::kWalkStep;
+    if (!insideMapBounds(next.x, next.z, 1.0f)) break;
+    p = next;
+    travelled += track::kWalkStep;
+    path.push_back(p);
+  }
+
+  const int points = static_cast<int>(path.size());
+  if (points < 4) return route;  // too flat, or too small, to carry a line
+
+  const auto stopAt = [&](int index) {
+    int i = index;
+    if (i < 0) i = 0;
+    if (i > points - 1) i = points - 1;
+
+    const glm::vec3 here = path[static_cast<size_t>(i)];
+    const glm::vec3 ahead = path[static_cast<size_t>(i + 1 < points ? i + 1 : i)];
+    const glm::vec3 behind = path[static_cast<size_t>(i > 0 ? i - 1 : i)];
+    glm::vec3 dir = ahead - behind;
+    dir.y = 0.0f;
+    if (glm::dot(dir, dir) < 1e-6f) dir = glm::vec3(0.0f, 0.0f, 1.0f);
+    dir = glm::normalize(dir);
+
+    TrackStop stop;
+    stop.position = glm::vec3(here.x, height(here.x, here.z), here.z);
+    stop.yaw = std::atan2(dir.x, dir.z);
+    return stop;
+  };
+
+  for (int k = 1; k <= track::kCheckpointCount; ++k) {
+    const float fraction =
+        static_cast<float>(k) / static_cast<float>(track::kCheckpointCount + 1);
+    route.checkpoints.push_back(
+        stopAt(static_cast<int>(std::lround(fraction * static_cast<float>(points - 1)))));
+  }
+  route.finish = stopAt(points - 1);
+  route.valid = static_cast<int>(route.checkpoints.size()) == track::kCheckpointCount;
+  return route;
 }
 
 }  // namespace
@@ -486,7 +613,13 @@ void buildMesh(MeshData& out) {
       // reads as just another lump in the grass and there is nothing to aim at.
       c = glm::mix(c, packed, jumpBlend(x, z) * 0.8f);
 
-      out.vertices[static_cast<size_t>(iz) * nxv + ix] = {glm::vec3(x, height(x, z), z), c};
+      // Smooth normal from the same central differences used for the slope, so
+      // the hillside is lit as one continuous surface.
+      const glm::vec3 n = glm::normalize(
+          glm::vec3(-dhx / (2.0f * eps), 1.0f, -dhz / (2.0f * eps)));
+
+      out.vertices[static_cast<size_t>(iz) * nxv + ix] = {
+          glm::vec3(x, height(x, z), z), n, c};
     }
   }
 
@@ -514,6 +647,63 @@ void buildDecoration(MeshData& out) {
     return;
   }
   buildBakedDecoration(baked(g_map), out);
+}
+
+const TrackRoute& trackRoute() {
+  static const TrackRoute freeRide{};
+  if (g_map == MapId::kSlopestyle) return freeRide;
+  static TrackRoute cache[3];
+  static bool built[3] = {false, false, false};
+  const size_t index = static_cast<size_t>(static_cast<int>(g_map));
+  if (!built[index]) {
+    built[index] = true;  // even a flat map is only asked about once
+    cache[index] = deriveTrack();
+  }
+  return cache[index];
+}
+
+void buildCheckpointMesh(const TrackRoute& route, MeshData& out) {
+  out.clear();
+  if (!route.valid) return;
+
+  MeshBuilder builder;
+  const glm::vec3 slateDark = math::hexToLinear(0x565a61);
+  const glm::vec3 slateLight = math::hexToLinear(0x767b82);
+  const glm::vec3 ribbon = math::hexToLinear(0xd8a13a);  // the menus' gold, on the fell
+
+  const auto cairn = [&](const TrackStop& stop) {
+    const glm::vec3 forward(std::sin(stop.yaw), 0.0f, std::cos(stop.yaw));
+    glm::vec3 side = glm::cross(forward, glm::vec3(0.0f, 1.0f, 0.0f));
+    if (glm::dot(side, side) < 1e-6f) side = glm::vec3(1.0f, 0.0f, 0.0f);
+    side = glm::normalize(side);
+
+    const glm::vec3 base = stop.position + side * track::kCairnOffset;
+    float y = height(base.x, base.z);
+
+    // A stack of slate slabs, each a little smaller and turned a little from the
+    // one below, the way a pile put up by hand looks.
+    constexpr int kSlabs = 6;
+    for (int i = 0; i < kSlabs; ++i) {
+      const float t = static_cast<float>(i) / static_cast<float>(kSlabs - 1);
+      const float half = 0.52f - 0.24f * t;
+      const float thick = 0.13f - 0.03f * t;
+      const glm::quat rot =
+          glm::angleAxis(0.37f * static_cast<float>(i), glm::vec3(0.0f, 1.0f, 0.0f));
+      builder.addBox(glm::vec3(base.x, y + thick, base.z),
+                     glm::vec3(half, thick, half * 0.85f), rot,
+                     (i % 2 == 0) ? slateDark : slateLight);
+      y += 2.0f * thick * 0.94f;
+    }
+
+    // Cloth ribbon on the top, in the line's colour.
+    builder.addBox(glm::vec3(base.x, y + 0.42f, base.z),
+                   glm::vec3(0.06f, 0.42f, 0.02f), ribbon);
+  };
+
+  for (const TrackStop& stop : route.checkpoints) cairn(stop);
+  cairn(route.finish);
+
+  out = builder.take();
 }
 
 }  // namespace trails::terrain

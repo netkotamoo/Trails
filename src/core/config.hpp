@@ -60,6 +60,28 @@ inline constexpr float kLoadingSeconds = 1.2f;
 inline constexpr float kVolumeStep = 0.1f;
 }  // namespace ui
 
+// --- R1: checkpoints and the finish loop ------------------------------------
+// Nothing here is authored: the cairns and the finish are derived from each
+// track's own fall line at load, so they follow the map whenever it changes.
+namespace track {
+/** Cairns per track, placed at even stations between the spawn and the finish. */
+inline constexpr int   kCheckpointCount = 3;
+/** Ride within this many metres (measured on the ground plane) to claim a cairn. */
+inline constexpr float kCaptureRadius   = 12.0f;
+/** The finish zone: a disc this wide around the bottom of the derived line. */
+inline constexpr float kFinishRadius    = 11.0f;
+/** How long the finish fade out - and the fade back in - each take, in seconds. */
+inline constexpr float kFinishFadeSeconds = 0.9f;
+/** The fall-line walk: how far each sample steps, and how hard it chases the
+ *  gradient (0 = hold the heading, 1 = turn onto the steepest descent at once). */
+inline constexpr float kWalkStep  = 2.0f;
+inline constexpr float kWalkBlend = 0.35f;
+/** Give up looking for the bottom after this much ground, in metres. */
+inline constexpr float kMaxLength = 900.0f;
+/** Cairns stand this far off the line, so you ride past them rather than through. */
+inline constexpr float kCairnOffset = 2.5f;
+}  // namespace track
+
 // --- Simulation -------------------------------------------------------------
 namespace sim {
 // Fixed physics timestep, decoupled from the render framerate. 120 Hz keeps the
@@ -108,6 +130,23 @@ inline constexpr float kPitchClamp    = 0.24f;   // rad, never more than this
 // Tyre grip against sideways slide, in 1/s of lateral velocity killed.
 inline constexpr float kGripLowSpeed  = 11.5f;
 inline constexpr float kGripHighSpeed = 4.5f;
+
+// --- Steep ground -----------------------------------------------------------
+// A tyre can only put power down and hold a line up to a certain grade; past
+// that the dirt takes over. Both angles are measured between the ground normal
+// and world up, so 0 is flat ground and pi/2 is a vertical wall.
+/** Traction starts fading here. Below it the bike rides exactly as it did. */
+inline constexpr float kGripSlope     = 0.70f;  // rad, about 40 deg
+/** At and past this the bike cannot hold: no drive left, and it slides. */
+inline constexpr float kMaxRideSlope  = 1.00f;  // rad, about 57 deg
+/** Extra rolling resistance per unit of steepness - the dirt taking it back. */
+inline constexpr float kSlopeRollGain = 1.6f;
+/**
+ * Extra pull down the fall line at full steepness, as a fraction of g. It sits
+ * on top of the gravity the bike already feels, so it only has to be enough to
+ * make the bike clear a wall rather than balance on it.
+ */
+inline constexpr float kSlopeSlide    = 0.6f;
 
 // --- Milestone 3: riding feel ----------------------------------------------
 // Mid-air control. The player commands an angular *rate* per axis; the chassis

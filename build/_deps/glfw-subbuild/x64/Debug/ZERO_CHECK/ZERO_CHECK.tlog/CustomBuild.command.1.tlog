@@ -1,0 +1,10 @@
+^C:\USERS\NETKO TAMO\DOCUMENTS\TRAILS\BUILD\_DEPS\GLFW-SUBBUILD\CMAKEFILES\42833E9161C199246F3ED76EA98CABF5\GENERATE.STAMP.RULE
+setlocal
+"C:\Program Files\CMake\bin\cmake.exe" "-SC:/Users/Netko Tamo/Documents/Trails/build/_deps/glfw-subbuild" "-BC:/Users/Netko Tamo/Documents/Trails/build/_deps/glfw-subbuild" --check-stamp-list CMakeFiles/generate.stamp.list --vs-solution-file "C:/Users/Netko Tamo/Documents/Trails/build/_deps/glfw-subbuild/glfw-populate.sln"
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd

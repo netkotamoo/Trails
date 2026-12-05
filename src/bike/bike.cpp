@@ -18,6 +18,7 @@ using math::clamp01;
 using math::damp;
 using math::kPi;
 using math::lerp;
+using math::smoothstep;
 
 constexpr glm::vec3 kLocalUp{0.0f, 1.0f, 0.0f};
 constexpr glm::vec3 kLocalForward{0.0f, 0.0f, 1.0f};
@@ -53,9 +54,22 @@ float Bike::restHeightAboveGround() {
 }
 
 void Bike::reset(const glm::vec3& position, float yaw) {
+  // A fresh start is both the trailhead and where a crash comes back to; a
+  // passed cairn moves only the latter (setRespawnPoint), so R always returns
+  // to the top of the hill.
   spawnPosition_ = position;
   spawnYaw_ = yaw;
+  respawnPosition_ = position;
+  respawnYaw_ = yaw;
+  placeAt(position, yaw);
+}
 
+void Bike::setRespawnPoint(const glm::vec3& position, float yaw) {
+  respawnPosition_ = position;
+  respawnYaw_ = yaw;
+}
+
+void Bike::placeAt(const glm::vec3& position, float yaw) {
   yaw_ = yaw;
   yawRate_ = 0.0f;
   steerAngle_ = 0.0f;
@@ -398,7 +412,10 @@ void Bike::stepTumble(float dt) {
     w.spinAngle += w.spinRate * dt;
   }
 
-  if (crashTimer_ >= bike::kRespawnDelay) reset(spawnPosition_, spawnYaw_);
+  // Back to the last cairn passed, not the trailhead - a crash must never undo
+  // the ground the rider has already covered. placeAt (not reset) leaves the
+  // trailhead alone, so R still goes to the top.
+  if (crashTimer_ >= bike::kRespawnDelay) placeAt(respawnPosition_, respawnYaw_);
 }
 
 // --- Tricks and scoring ----------------------------------------------------
@@ -594,18 +611,47 @@ void Bike::step(const BikeInput& input, float dt) {
   const float vF = glm::dot(velocity_, groundFwd);
   const float vR = glm::dot(velocity_, groundRight);
 
+  // How far up the "you cannot ride this" ramp we are: 0 on anything gentle, 1
+  // on a face too steep to hold. The grade is read off the terrain itself and
+  // not off the chassis, which still lags the ground on the way into a pitch.
+  const glm::vec3 supportNormal =
+      airborne_ ? kWorldUp : terrain::normal(position_.x, position_.z);
+  const float slope = std::acos(clamp(supportNormal.y, 0.0f, 1.0f));
+  const float steep = smoothstep(bike::kGripSlope, bike::kMaxRideSlope, slope);
+
   glm::vec3 accel(0.0f, -sim::kGravity, 0.0f);
 
   if (!airborne_) {
+    // Losing the slope costs the tyre its drive: past a grade it can hold, a
+    // pedal is worth less and less, and at the ride limit there is no drive
+    // left at all.
+    const float drive = 1.0f - steep;
+
     if (throttle > 0.0f) {
-      accel += groundFwd * (throttle * bike::kPedalForce / bike::kMass);
+      accel += groundFwd * (throttle * bike::kPedalForce * drive / bike::kMass);
     } else if (throttle < 0.0f && std::abs(vF) > 0.05f) {
       // Brakes always oppose the direction of travel.
       const float direction = vF > 0.0f ? 1.0f : -1.0f;
-      accel += groundFwd * (-direction * -throttle * bike::kBrakeForce / bike::kMass);
+      accel += groundFwd *
+               (-direction * -throttle * bike::kBrakeForce * drive / bike::kMass);
     }
 
-    accel += groundFwd * (-bike::kRollResist * vF / bike::kMass);
+    // ...and the dirt takes the surplus back as rolling resistance.
+    accel += groundFwd *
+             (-bike::kRollResist * (1.0f + steep * bike::kSlopeRollGain) * vF /
+              bike::kMass);
+
+    // Past the grip slope the fall line pulls the bike down on top of the
+    // gravity it already feels. That is what makes a steep face something the
+    // bike slides off rather than something it perches on.
+    if (steep > 0.0f) {
+      glm::vec3 downhill(-supportNormal.x, 0.0f, -supportNormal.z);
+      const float len = glm::length(downhill);
+      if (len > 1e-4f) {
+        accel += (downhill / len) *
+                 (sim::kGravity * std::sin(slope) * bike::kSlopeSlide * steep);
+      }
+    }
 
     // Tyre grip: bleed sideways velocity, less of it at speed so fast corners
     // drift a little instead of railing.
@@ -639,6 +685,22 @@ void Bike::step(const BikeInput& input, float dt) {
   }
 
   velocity_ += accel * dt;
+
+  // A face past the ride limit is a wall, not a ramp. The height field is
+  // single-valued, so the safety net at the end of this step would otherwise
+  // teleport the chassis straight up onto whatever it is facing - which is
+  // exactly how the bike used to ride vertical faces and "climb" buildings.
+  // Uphill motion is refused here, before the position integrates, so the bike
+  // stalls against the face and the fall-line pull above takes it back down.
+  if (!airborne_ && supportNormal.y < std::cos(bike::kMaxRideSlope)) {
+    glm::vec3 upHill(-supportNormal.x, 0.0f, -supportNormal.z);
+    const float len = glm::length(upHill);
+    if (len > 1e-4f) {
+      upHill /= len;
+      const float intoFace = glm::dot(velocity_, upHill);
+      if (intoFace > 0.0f) velocity_ -= upHill * intoFace;
+    }
+  }
 
   const float speedCap = bike::kMaxSpeed * (tucked_ ? bike::kTuckSpeedGain : 1.0f);
   const float horizontalSpeed = speed();

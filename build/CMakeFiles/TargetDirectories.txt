@@ -1,0 +1,11 @@
+C:/Users/Netko Tamo/Documents/Trails/build/CMakeFiles/Trails.dir
+C:/Users/Netko Tamo/Documents/Trails/build/CMakeFiles/TrailsSelfTest.dir
+C:/Users/Netko Tamo/Documents/Trails/build/CMakeFiles/TrailsMapBaker.dir
+C:/Users/Netko Tamo/Documents/Trails/build/CMakeFiles/TrailsParkGen.dir
+C:/Users/Netko Tamo/Documents/Trails/build/CMakeFiles/ALL_BUILD.dir
+C:/Users/Netko Tamo/Documents/Trails/build/CMakeFiles/ZERO_CHECK.dir
+C:/Users/Netko Tamo/Documents/Trails/build/_deps/glfw-build/CMakeFiles/ALL_BUILD.dir
+C:/Users/Netko Tamo/Documents/Trails/build/_deps/glfw-build/src/CMakeFiles/glfw.dir
+C:/Users/Netko Tamo/Documents/Trails/build/_deps/glfw-build/src/CMakeFiles/update_mappings.dir
+C:/Users/Netko Tamo/Documents/Trails/build/_deps/glm-build/CMakeFiles/ALL_BUILD.dir
+C:/Users/Netko Tamo/Documents/Trails/build/_deps/glm-build/glm/CMakeFiles/glm.dir

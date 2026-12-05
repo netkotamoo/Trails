@@ -1,0 +1,10 @@
+^C:\USERS\NETKO TAMO\DOCUMENTS\TRAILS\BUILD\_DEPS\GLM-SUBBUILD\CMAKEFILES\1B496A882220C50C48A9DBC3DD3E0A32\GENERATE.STAMP.RULE
+setlocal
+"C:\Program Files\CMake\bin\cmake.exe" "-SC:/Users/Netko Tamo/Documents/Trails/build/_deps/glm-subbuild" "-BC:/Users/Netko Tamo/Documents/Trails/build/_deps/glm-subbuild" --check-stamp-list CMakeFiles/generate.stamp.list --vs-solution-file "C:/Users/Netko Tamo/Documents/Trails/build/_deps/glm-subbuild/glm-populate.sln"
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd

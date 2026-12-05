@@ -53,6 +53,8 @@ FetchContent_MakeAvailable(glfw glm)
 # about six keeps the generated source - and the build - to a sane size, and
 # decoding it when a park is first selected costs a few milliseconds.
 set(TRAILS_MAP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/assets")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${TRAILS_MAP_DIR}/slopestyle.map" "${TRAILS_MAP_DIR}/downhill.map")
 
 # Emits the hex for one .map as a list of literals, plus its chunk and byte
 # counts, into `<prefix>_CHUNKS`, `<prefix>_COUNT` and `<prefix>_BYTES`.
@@ -158,6 +160,9 @@ endforeach()
 # Built as a library for the same reason the self-test is: the machine refuses
 # to launch a freshly built unsigned .exe, but loads a library without complaint.
 add_library(TrailsMapBaker SHARED tools/bake_map.cpp)
+add_executable(TrailsParkGen EXCLUDE_FROM_ALL tools/gen_park.cpp)
+target_include_directories(TrailsParkGen PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(TrailsParkGen PRIVATE glm::glm)
 target_include_directories(TrailsMapBaker PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 if(MSVC)
   target_compile_options(TrailsMapBaker PRIVATE /W4 /permissive- /MP /utf-8 /EHsc)

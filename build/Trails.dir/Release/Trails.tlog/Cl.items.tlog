@@ -1,0 +1,17 @@
+C:\Users\Netko Tamo\Documents\Trails\main.cpp;C:\Users\Netko Tamo\Documents\Trails\build\Trails.dir\Release\main.obj
+C:\Users\Netko Tamo\Documents\Trails\src\core\math_utils.cpp;C:\Users\Netko Tamo\Documents\Trails\build\Trails.dir\Release\math_utils.obj
+C:\Users\Netko Tamo\Documents\Trails\src\render\gl_core.cpp;C:\Users\Netko Tamo\Documents\Trails\build\Trails.dir\Release\gl_core.obj
+C:\Users\Netko Tamo\Documents\Trails\src\render\shader.cpp;C:\Users\Netko Tamo\Documents\Trails\build\Trails.dir\Release\shader.obj
+C:\Users\Netko Tamo\Documents\Trails\src\render\mesh.cpp;C:\Users\Netko Tamo\Documents\Trails\build\Trails.dir\Release\mesh.obj
+C:\Users\Netko Tamo\Documents\Trails\src\render\renderer.cpp;C:\Users\Netko Tamo\Documents\Trails\build\Trails.dir\Release\renderer.obj
+C:\Users\Netko Tamo\Documents\Trails\src\render\hud.cpp;C:\Users\Netko Tamo\Documents\Trails\build\Trails.dir\Release\hud.obj
+C:\Users\Netko Tamo\Documents\Trails\src\world\terrain.cpp;C:\Users\Netko Tamo\Documents\Trails\build\Trails.dir\Release\terrain.obj
+C:\Users\Netko Tamo\Documents\Trails\src\world\environment.cpp;C:\Users\Netko Tamo\Documents\Trails\build\Trails.dir\Release\environment.obj
+C:\Users\Netko Tamo\Documents\Trails\src\bike\bike_model.cpp;C:\Users\Netko Tamo\Documents\Trails\build\Trails.dir\Release\bike_model.obj
+C:\Users\Netko Tamo\Documents\Trails\src\bike\bike.cpp;C:\Users\Netko Tamo\Documents\Trails\build\Trails.dir\Release\bike.obj
+C:\Users\Netko Tamo\Documents\Trails\src\camera\chase_camera.cpp;C:\Users\Netko Tamo\Documents\Trails\build\Trails.dir\Release\chase_camera.obj
+C:\Users\Netko Tamo\Documents\Trails\src\input\input.cpp;C:\Users\Netko Tamo\Documents\Trails\build\Trails.dir\Release\input.obj
+C:\Users\Netko Tamo\Documents\Trails\src\audio\audio.cpp;C:\Users\Netko Tamo\Documents\Trails\build\Trails.dir\Release\audio.obj
+C:\Users\Netko Tamo\Documents\Trails\src\ui\menu.cpp;C:\Users\Netko Tamo\Documents\Trails\build\Trails.dir\Release\menu.obj
+C:\Users\Netko Tamo\Documents\Trails\src\app\app.cpp;C:\Users\Netko Tamo\Documents\Trails\build\Trails.dir\Release\app.obj
+C:\Users\Netko Tamo\Documents\Trails\build\generated\map_blobs.cpp;C:\Users\Netko Tamo\Documents\Trails\build\Trails.dir\Release\map_blobs.obj

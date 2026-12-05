@@ -1,0 +1,10 @@
+^C:\USERS\NETKO TAMO\DOCUMENTS\TRAILS\BUILD\CMAKEFILES\AFA2328DAC125B2B493CFD0597531D5D\GENERATE.STAMP.RULE
+setlocal
+"C:\Program Files\CMake\bin\cmake.exe" "-SC:/Users/Netko Tamo/Documents/Trails" "-BC:/Users/Netko Tamo/Documents/Trails/build" --check-stamp-list CMakeFiles/generate.stamp.list --vs-solution-file "C:/Users/Netko Tamo/Documents/Trails/build/Trails.sln"
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd

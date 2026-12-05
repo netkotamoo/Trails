@@ -1,5 +1,6 @@
 #pragma once
 #include <string>
+#include <vector>
 
 #include <glm/glm.hpp>
 
@@ -68,6 +69,40 @@ glm::vec3 spawnPoint();
 
 /** Heading at the spawn, in radians; 0 faces +Z, down the fall line. */
 float spawnYaw();
+
+/**
+ * One derived marker on a track: a spot on the ground and the heading the line
+ * runs there, so a rider put back on it is already pointed downhill.
+ */
+struct TrackStop {
+  glm::vec3 position{0.0f};  // y is exactly on the ground
+  float yaw = 0.0f;          // heading of the line at this stop, radians
+};
+
+/**
+ * R1: the checkpoints and the finish of the current map.
+ *
+ * Derived from the map's own geometry at first use - a walk down the fall line
+ * from the spawn, stepping with the gradient, sampled onto evenly spaced
+ * stations and snapped to the ground. Nothing is authored, so the cairns
+ * re-derive themselves whenever the maps change.
+ */
+struct TrackRoute {
+  bool valid = false;
+  std::vector<TrackStop> checkpoints;  // track::kCheckpointCount of them
+  TrackStop finish;
+};
+
+/** Derived once per map and cached for the run. `valid` is false if the map is
+ *  too flat or too small to carry a line. */
+const TrackRoute& trackRoute();
+
+/**
+ * Builds the cairn geometry for a route: a stack of slate for every checkpoint
+ * and the finish, each with a cloth ribbon, set just off the line. Drawn but
+ * never ridden on, exactly like the scenery.
+ */
+void buildCheckpointMesh(const TrackRoute& route, MeshData& out);
 
 struct RayHit {
   bool hit = false;

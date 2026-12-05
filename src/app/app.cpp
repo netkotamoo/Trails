@@ -93,13 +93,15 @@ glm::vec4 awardColor(const TrickAward& award) {
 }
 
 /**
- * Speedometer bottom right, session score top right, award popups bottom
- * centre, control hints bottom left. Glyph scales are whole numbers so the
- * 5x7 bitmap stays crisp. The hint wording follows whichever device is driving,
- * which is what the brief means by prompts switching when the device changes.
+ * Speedometer bottom right, session score top right, cairn progress top left,
+ * award popups bottom centre, control hints bottom left. Glyph scales are whole
+ * numbers so the 5x7 bitmap stays crisp. The hint wording follows whichever
+ * device is driving, which is what the brief means by prompts switching when
+ * the device changes.
  */
 void drawHud(Hud& hud, const Bike& bike, const std::vector<HudPopup>& popups, int width,
-             int height, bool gamepad) {
+             int height, bool gamepad, int checkpointsPassed, int checkpointTotal,
+             float fade) {
   hud.begin(width, height);
 
   const float scale = math::clamp(std::round(static_cast<float>(height) / 360.0f), 2.0f, 4.0f);
@@ -112,6 +114,12 @@ void drawHud(Hud& hud, const Bike& bike, const std::vector<HudPopup>& popups, in
                                 const std::string& value) {
     hud.text(right - Hud::textWidth(size, value), y, size, color, value);
   };
+
+  // --- Cairn progress, top left -------------------------------------------
+  // Quiet, at the edge: which checkpoint the next crash would return you to.
+  const glm::vec4 gold(0.85f, 0.72f, 0.42f, 0.95f);
+  if (checkpointTotal > 0) hud.text(pad, pad, scale, gold,
+           "CAIRN " + integer(checkpointsPassed) + "/" + integer(checkpointTotal));
 
   // --- Session scoreboard, top right --------------------------------------
   float y = pad;
@@ -148,12 +156,20 @@ void drawHud(Hud& hud, const Bike& bike, const std::vector<HudPopup>& popups, in
   const int count = static_cast<int>(popups.size());
   for (int i = 0; i < count; ++i) {
     const HudPopup& popup = popups[static_cast<size_t>(count - 1 - i)];  // newest first
-    const float fade = math::clamp01((tricks::kPopupLife - popup.age) / 0.5f);
-    if (fade <= 0.0f) continue;
+    const float popupFade = math::clamp01((tricks::kPopupLife - popup.age) / 0.5f);
+    if (popupFade <= 0.0f) continue;
     const float rowY = static_cast<float>(height) - pad - (i + 1) * popupLine;
     const float x = (static_cast<float>(width) - Hud::textWidth(popupScale, popup.label)) * 0.5f;
-    hud.text(x, rowY, popupScale, glm::vec4(popup.color.r, popup.color.g, popup.color.b, fade),
-             popup.label);
+    hud.text(x, rowY, popupScale,
+             glm::vec4(popup.color.r, popup.color.g, popup.color.b, popupFade), popup.label);
+  }
+
+  // --- R1: the finish fade, over everything --------------------------------
+  // Black over the whole frame at the hand-off; the trailhead comes back up out
+  // of it, so the loop reads as going back up the hill rather than reloading.
+  if (fade > 0.0f) {
+    hud.rect(0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height),
+             glm::vec4(0.0f, 0.0f, 0.0f, math::clamp01(fade)));
   }
 
   hud.end();
@@ -1046,6 +1062,119 @@ int runSelfTest() {
            "top " + number(topY) + " m -> bottom " + number(bottomY) + " m");
   }
 
+  // --- R1: the derived checkpoints and finish ------------------------------
+  // Nothing about a track's checkpoints is authored: they are walked out of the
+  // map's own fall line at load. These checks are about that walk being sane on
+  // each park - a real line, markers on the ground, spaced out down the hill -
+  // and about a crash respecting the last cairn instead of the trailhead.
+  {
+    const auto checkRoute = [&report](terrain::MapId id) {
+      terrain::setMap(id);
+      const std::string name = terrain::mapName(id);
+      const terrain::TrackRoute& route = terrain::trackRoute();
+
+      report(name + " derives a runnable line from its own geometry", route.valid,
+             route.valid ? integer(static_cast<int>(route.checkpoints.size())) +
+                               " cairns and a finish"
+                         : "no line found");
+      if (!route.valid) return;
+
+      const auto onGround = [](const terrain::TrackStop& stop) {
+        return std::abs(stop.position.y -
+                        terrain::height(stop.position.x, stop.position.z)) < 0.01f;
+      };
+      bool everyCairnOnGround = true;
+      for (const terrain::TrackStop& stop : route.checkpoints) {
+        everyCairnOnGround &= onGround(stop);
+      }
+      report(name + " stands every cairn on its own ground",
+             everyCairnOnGround && onGround(route.finish), "all snapped to the surface");
+
+      // The line descends: the finish really is below the first cairn.
+      const float drop = route.checkpoints.front().position.y - route.finish.position.y;
+      report(name + " puts its finish below the first cairn", drop > 2.0f,
+             number(drop) + " m of descent");
+
+      // The cairns are spread out along the descent, not piled on one spot.
+      float closest = 1e30f;
+      glm::vec3 previous = terrain::spawnPoint();
+      for (const terrain::TrackStop& stop : route.checkpoints) {
+        closest = std::min(closest, glm::distance(previous, stop.position));
+        previous = stop.position;
+      }
+      report(name + " spaces its cairns wider apart than the capture radius",
+             closest > track::kCaptureRadius,
+             "closest pair " + number(closest) + " m apart, radius " +
+                 number(track::kCaptureRadius) + " m");
+
+      MeshData cairns;
+      terrain::buildCheckpointMesh(route, cairns);
+      report(name + " builds cairn geometry to draw",
+             cairns.indices.size() >= 3 && cairns.indices.size() % 3 == 0,
+             integer(static_cast<int>(cairns.indices.size() / 3)) + " cairn triangles");
+    };
+
+    terrain::setMap(terrain::MapId::kSlopestyle);
+    const auto& freeRide = terrain::trackRoute();
+    MeshData freeRideMarkers;
+    terrain::buildCheckpointMesh(freeRide, freeRideMarkers);
+    report("Playground has no race route or markers",
+           !freeRide.valid && freeRide.checkpoints.empty() && freeRideMarkers.indices.empty(),
+           terrain::mapSummary());
+    checkRoute(terrain::MapId::kDownhill);
+
+    // A crash after a cairn comes back to the cairn, not to the top. This uses
+    // the Milestone 3 crash sequence, which is the proven deterministic one.
+    {
+      terrain::setMap(terrain::MapId::kHill);
+      const glm::vec3 spawn = terrain::spawnPoint();
+      const float cairnX = 15.0f;
+      const float cairnZ = spawn.z + 70.0f;  // well down the hill, off the trailhead
+      const glm::vec3 cairn(cairnX, terrain::height(cairnX, cairnZ), cairnZ);
+
+      Bike bike;
+      bike.reset(spawn, 0.0f);
+      bike.setRespawnPoint(cairn, 0.0f);  // as if a cairn had just been passed
+
+      for (int i = 0; i < 120; ++i) bike.step(BikeInput{}, sim::kFixedDt);  // settle
+      BikeInput charge;
+      charge.preload = true;
+      for (int i = 0; i < 40; ++i) bike.step(charge, sim::kFixedDt);
+      bike.step(BikeInput{}, sim::kFixedDt);  // release
+
+      BikeInput whip;
+      whip.roll = 1.0f;
+      bool wentDown = false;
+      for (int i = 0; i < 600 && !wentDown; ++i) {
+        bike.step(whip, sim::kFixedDt);
+        wentDown = bike.crashed();
+      }
+      int respawnStep = -1;
+      for (int i = 0; i < 600 && respawnStep < 0; ++i) {
+        bike.step(BikeInput{}, sim::kFixedDt);
+        if (!bike.crashed()) respawnStep = i;
+      }
+
+      const glm::vec2 here(bike.position().x, bike.position().z);
+      const float toCairn = glm::distance(here, glm::vec2(cairn.x, cairn.z));
+      const float toTop = glm::distance(here, glm::vec2(spawn.x, spawn.z));
+      report("a crash after a cairn comes back to the cairn, not the trailhead",
+             wentDown && respawnStep >= 0 && toCairn < 1.0f && toTop > 20.0f,
+             "back " + number(toCairn) + " m from the cairn, " + number(toTop) +
+                 " m from the top");
+
+      // R still goes to the top: reset() re-arms the respawn at the trailhead.
+      BikeInput again;
+      again.reset = true;
+      bike.step(again, sim::kFixedDt);
+      report("a reset still returns to the trailhead after a cairn",
+             std::abs(bike.position().z - spawn.z) < 0.01f,
+             "z " + number(bike.position().z) + " m");
+    }
+
+    terrain::setMap(terrain::MapId::kHill);  // leave the world as it was found
+  }
+
   std::printf("%s (%d failure%s)\n", failures == 0 ? "PASSED" : "FAILED", failures,
               failures == 1 ? "" : "s");
   return failures == 0 ? 0 : 1;
@@ -1113,6 +1242,7 @@ int runGame(const AppConfig& config) {
   // disagree. The scenery is drawn but never ridden on.
   Mesh terrainMesh;
   Mesh sceneryMesh;
+  Mesh checkpointMesh;
   const auto loadTerrain = [&](terrain::MapId id) {
     terrain::setMap(id);
     MeshData data;
@@ -1123,9 +1253,15 @@ int runGame(const AppConfig& config) {
     terrain::buildDecoration(data);
     const size_t sceneryTriangles = data.indices.size() / 3;
     sceneryMesh.upload(data);
+    // R1: the cairns and the finish are derived from this map's own geometry, so
+    // they are built here, right after the map that carries them.
+    data.clear();
+    terrain::buildCheckpointMesh(terrain::trackRoute(), data);
+    const size_t cairnTriangles = data.indices.size() / 3;
+    checkpointMesh.upload(data);
     std::printf("[app] %s: %s\n", terrain::mapName(id), terrain::mapSummary().c_str());
-    std::printf("[app] %zu ground triangles, %zu scenery triangles\n", surfaceTriangles,
-                sceneryTriangles);
+    std::printf("[app] %zu ground triangles, %zu scenery triangles, %zu cairn triangles\n",
+                surfaceTriangles, sceneryTriangles, cairnTriangles);
   };
   loadTerrain(terrain::map());
 
@@ -1171,10 +1307,17 @@ int runGame(const AppConfig& config) {
   bool wasCrashed = false;
   std::vector<HudPopup> popups;
 
+  // --- R1: the checkpoint run ----------------------------------------------
+  // How many cairns this run has claimed, and the finish hand-off: stage 0 is
+  // riding, 1 is fading out to black, 2 is fading the trailhead back in.
+  int checkpointsPassed = 0;
+  int finishStage = 0;
+  float finishTimer = 0.0f;
+
   /**
    * Puts the bike back on the trailhead of the current map and forgets the
    * frame-to-frame state that belongs to the world that was just left. Shared
-   * by "start", "restart" and every map swap.
+   * by "start", "restart", the finish loop and every map swap.
    */
   const auto placeAtStart = [&]() {
     bike.reset(terrain::spawnPoint(), terrain::spawnYaw());
@@ -1183,6 +1326,9 @@ int runGame(const AppConfig& config) {
     previousImpact = 0.0f;
     wasCrashed = false;
     accumulator = 0.0;
+    checkpointsPassed = 0;
+    finishStage = 0;
+    finishTimer = 0.0f;
     bike.clearAwards();
   };
 
@@ -1282,34 +1428,79 @@ int runGame(const AppConfig& config) {
     }
 
     // --- Fixed-timestep simulation, decoupled from the framerate -----------
-    // Only while the world is live: a menu freezes the bike where it stands.
+    // Only while the world is live: a menu freezes the bike where it stands,
+    // and so does the finish hand-off while the screen fades.
     if (ui.screen == Screen::kPlaying) {
-      const BikeInput bikeInput = input.bikeInput();
-      accumulator += elapsed;
-      int steps = 0;
-      while (accumulator >= sim::kFixedDt && steps < sim::kMaxSteps) {
-        bike.step(bikeInput, sim::kFixedDt);
-        accumulator -= sim::kFixedDt;
-        ++steps;
-      }
-      if (steps >= sim::kMaxSteps) accumulator = 0.0;  // drop the backlog, stay real-time
+      if (finishStage == 0) {
+        const BikeInput bikeInput = input.bikeInput();
+        accumulator += elapsed;
+        int steps = 0;
+        while (accumulator >= sim::kFixedDt && steps < sim::kMaxSteps) {
+          bike.step(bikeInput, sim::kFixedDt);
+          accumulator -= sim::kFixedDt;
+          ++steps;
+        }
+        if (steps >= sim::kMaxSteps) accumulator = 0.0;  // drop the backlog, stay real-time
 
-      // --- Feedback -------------------------------------------------------
-      const float impact = bike.lastLandingImpact();
-      if (impact > 3.0f && std::abs(impact - previousImpact) > 0.25f) {
-        chase.addShake(math::clamp(impact / 26.0f, 0.0f, 0.8f));
-        const float hit = math::clamp01(impact / 14.0f);
-        audio.play(impact > 8.0f ? Sfx::kLandingHard : Sfx::kLandingSoft, hit);
-        if (impact > 6.0f) audio.play(Sfx::kSpring, hit);
-      }
-      previousImpact = impact;
+        // --- Feedback -----------------------------------------------------
+        const float impact = bike.lastLandingImpact();
+        if (impact > 3.0f && std::abs(impact - previousImpact) > 0.25f) {
+          chase.addShake(math::clamp(impact / 26.0f, 0.0f, 0.8f));
+          const float hit = math::clamp01(impact / 14.0f);
+          audio.play(impact > 8.0f ? Sfx::kLandingHard : Sfx::kLandingSoft, hit);
+          if (impact > 6.0f) audio.play(Sfx::kSpring, hit);
+        }
+        previousImpact = impact;
 
-      // A crash is one big hit, not a run of small ones.
-      if (bike.crashed() && !wasCrashed) {
-        chase.addShake(0.9f);
-        audio.play(Sfx::kCrash, 1.0f);
+        // A crash is one big hit, not a run of small ones.
+        if (bike.crashed() && !wasCrashed) {
+          chase.addShake(0.9f);
+          audio.play(Sfx::kCrash, 1.0f);
+        }
+        wasCrashed = bike.crashed();
+
+        // --- R1: the cairns and the finish --------------------------------
+        // Measured on the ground plane; both zones are wide enough that a
+        // rider following the fall line cannot thread past them. A tumbling
+        // bike claims nothing until it is back on its wheels.
+        const terrain::TrackRoute& route = terrain::trackRoute();
+        if (route.valid && !bike.crashed()) {
+          const glm::vec2 at(bike.position().x, bike.position().z);
+          if (checkpointsPassed < static_cast<int>(route.checkpoints.size())) {
+            const terrain::TrackStop& cairn = route.checkpoints[checkpointsPassed];
+            const float gap =
+                glm::distance(at, glm::vec2(cairn.position.x, cairn.position.z));
+            if (gap <= track::kCaptureRadius) {
+              // Claim it: a crash now returns here, and the chime says so.
+              bike.setRespawnPoint(cairn.position, cairn.yaw);
+              ++checkpointsPassed;
+              audio.play(Sfx::kCheckpoint, 1.0f);
+            }
+          } else {
+            const float gap = glm::distance(
+                at, glm::vec2(route.finish.position.x, route.finish.position.z));
+            if (gap <= track::kFinishRadius) {
+              audio.play(Sfx::kCheckpoint, 1.0f);
+              finishStage = 1;  // out at the bottom...
+              finishTimer = 0.0f;
+            }
+          }
+        }
+      } else {
+        // The hand-off runs on wall-clock time, not the fixed step, because it
+        // is a screen effect. Out at the bottom, then back in at the top with
+        // the session score intact - only the run's progress is reset.
+        finishTimer += frameDt;
+        if (finishTimer >= track::kFinishFadeSeconds) {
+          if (finishStage == 1) {
+            placeAtStart();   // resets the run; bike.reset() keeps the score
+            finishStage = 2;  // ...and back in at the trailhead
+          } else {
+            finishStage = 0;
+          }
+          finishTimer = 0.0f;
+        }
       }
-      wasCrashed = bike.crashed();
     }
 
     // --- Audio: what the mixer should be doing this frame -----------------
@@ -1343,6 +1534,7 @@ int runGame(const AppConfig& config) {
     renderer.beginShadowPass(bike.position());
     renderer.drawShadowCaster(terrainMesh, identity);
     renderer.drawShadowCaster(sceneryMesh, identity);
+    renderer.drawShadowCaster(checkpointMesh, identity);
     renderer.drawShadowCaster(bikeFrameMesh, bikeModel);
     renderer.drawShadowCaster(bikeWheelMesh, rearWheelModel);
     renderer.drawShadowCaster(bikeWheelMesh, frontWheelModel);
@@ -1355,6 +1547,7 @@ int runGame(const AppConfig& config) {
     renderer.beginFrame(chase.view(aspect));
     renderer.drawMesh(terrainMesh, identity);
     renderer.drawMesh(sceneryMesh, identity);
+    renderer.drawMesh(checkpointMesh, identity);
     renderer.drawMesh(bikeFrameMesh, bikeModel, riderAlpha);
     renderer.drawMesh(bikeRiderMesh, riderModel, riderAlpha);
     renderer.drawMesh(bikeWheelMesh, rearWheelModel, riderAlpha);
@@ -1380,7 +1573,17 @@ int runGame(const AppConfig& config) {
       const size_t maxPopups = static_cast<size_t>(tricks::kMaxPopups);
       if (popups.size() > maxPopups) popups.erase(popups.begin(), popups.end() - maxPopups);
 
-      drawHud(hud, bike, popups, framebufferWidth, framebufferHeight, ui.gamepad);
+      // The finish hand-off: black at the bottom, then out of black at the top.
+      float finishFade = 0.0f;
+      if (finishStage == 1) {
+        finishFade = math::clamp01(finishTimer / track::kFinishFadeSeconds);
+      } else if (finishStage == 2) {
+        finishFade = 1.0f - math::clamp01(finishTimer / track::kFinishFadeSeconds);
+      }
+      const int checkpointTotal =
+          static_cast<int>(terrain::trackRoute().checkpoints.size());
+      drawHud(hud, bike, popups, framebufferWidth, framebufferHeight, ui.gamepad,
+              checkpointsPassed, checkpointTotal, finishFade);
     } else if (ui.screen == Screen::kLoading) {
       drawLoading(hud, ui, framebufferWidth, framebufferHeight);
     } else {
@@ -1394,6 +1597,7 @@ int runGame(const AppConfig& config) {
   bikeWheelMesh.destroy();
   bikeRiderMesh.destroy();
   bikeFrameMesh.destroy();
+  checkpointMesh.destroy();
   sceneryMesh.destroy();
   terrainMesh.destroy();
   hud.shutdown();

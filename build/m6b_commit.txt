@@ -1,0 +1,42 @@
+M6b: menus, pause, settings, loading screen and a flat playground map
+
+The screens the brief asks for, and the two maps the menu can start.
+
+Screens
+- A small screen state machine now owns the window: main menu, loading,
+  playing, paused and settings, one at a time.
+- Main menu: PLAYGROUND / TIME TRIAL / SETTINGS / QUIT.
+- Escape (or pad START/B) pauses; the pause menu resumes, restarts, opens
+  settings, returns to the main menu or quits. The window close button still
+  quits, but Escape is now the menus'.
+- A short held LOADING card plays while a map mesh is built and uploaded, with
+  a progress bar and a control tip.
+- Control hints on the HUD, in the menus and on the loading card switch wording
+  when a gamepad takes over, which is what the brief means by prompts switching
+  when the device changes.
+
+Settings
+- Master, effects and ambient volume faders, VSYNC toggle, and DIFFICULTY:
+  ASSISTED / MEDIUM / HARSH. HARSH is byte for byte the tuning the game has
+  always shipped with, so nothing about the shipped feel moved.
+- The three volume faders were already on the synth; nothing new was added
+  there. VSYNC drives glfwSwapInterval.
+
+Maps
+- terrain grew a MapId and a setMap/map/mapName swap, plus a stateless query so
+  the drawn mesh and the wheel raycasts can never disagree.
+- TIME TRIAL is the existing sculpted hillside, untouched.
+- PLAYGROUND is a placeholder for now: one endless flat pad, laid out as a
+  checker with a little grain so the eye has something to run past. The real
+  bike-park track drops in here later, and the time trial grows real timing.
+
+Rendering and input
+- Hud gained a solid atlas cell and rect()/pushQuad(), so panels and the
+  highlight bar ride the same shader and the same draw call as the text
+  instead of a second pipeline.
+- Input gained a MenuNav block with edge triggering, from keys and gamepad.
+- quitRequested() is gone; Escape belongs to the menus now.
+
+Verification
+- Adds difficulty and playground blocks to the self-test.
+- 57 checks, 0 failures. Builds clean.

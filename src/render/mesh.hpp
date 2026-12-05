@@ -9,11 +9,13 @@
 
 namespace trails {
 
-// Vertex layout: position + colour. The lighting normal is derived from screen
-// space derivatives in the fragment shader, which gives the faceted low-poly
-// look everywhere without storing normals.
+// Vertex layout: position + normal + colour. The terrain supplies smooth normals
+// from its height grid so the ground reads as one surface; everything else
+// (bike, rider, props) supplies a face normal so it lights exactly as the old
+// screen-space derivative did.
 struct Vertex {
   glm::vec3 position;
+  glm::vec3 normal;
   glm::vec3 color;
 };
 

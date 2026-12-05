@@ -94,9 +94,18 @@ class Bike {
   /**
    * Drops the bike upright on the terrain at `position` (y is taken from the
    * terrain) and remembers that spot as the trailhead spawn, so a later
-   * BikeInput::reset drops the rider back here.
+   * BikeInput::reset drops the rider back here. It also arms the crash respawn
+   * here, so a fresh start (or a finish) sends a crash back to the top too.
    */
   void reset(const glm::vec3& position, float yaw);
+
+  /**
+   * Moves the crash respawn down the line without moving the bike: this is what
+   * a passed cairn calls, so a crash puts the rider back at the last checkpoint
+   * instead of the trailhead. The trailhead itself is untouched, so R still
+   * returns to the top.
+   */
+  void setRespawnPoint(const glm::vec3& position, float yaw);
 
   /** Advance one fixed timestep. Always call with sim::kFixedDt. */
   void step(const BikeInput& input, float dt);
@@ -169,6 +178,9 @@ class Bike {
  private:
   enum class RideState { kRiding, kTumbling };
 
+  /** Places the bike upright at `position` and clears its ride state, without
+   *  touching where the trailhead or the crash respawn are. */
+  void placeAt(const glm::vec3& position, float yaw);
   void updateSuspension(float dt);
   void updateOrientation(const BikeInput& input, float dt);
   /** Runs the landing rule against the state at the moment of touchdown. */
@@ -193,6 +205,10 @@ class Bike {
   glm::vec3 velocity_{0.0f};
   glm::vec3 spawnPosition_{0.0f};
   float spawnYaw_ = 0.0f;
+  // Where a crash returns the rider. Follows the trailhead by default, then
+  // moves down the line as cairns are passed (see setRespawnPoint).
+  glm::vec3 respawnPosition_{0.0f};
+  float respawnYaw_ = 0.0f;
   glm::quat orientation_{1.0f, 0.0f, 0.0f, 0.0f};
   glm::vec3 angularVelocity_{0.0f};
 

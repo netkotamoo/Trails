@@ -1,0 +1,18 @@
+bake_map: C:\Users\Netko Tamo\Documents\Trails\TRAILS_Downhill_Bike_Park_HighPoly.obj -> C:\Users\Netko Tamo\Documents\Trails\assets\downhill.map
+  object Sculpted_Hillside_420k_Surface                 420000 triangles  DRIVABLE
+  object Topographic_Pedestal_Walls                       3702 triangles  scenery
+  object Trailhead_3D_Marker_Boards                       1596 triangles  scenery
+  object Trail_Marker_Posts_And_Flags                     2700 triangles  scenery
+  object Conifer_Tree_Clusters                           20880 triangles  scenery
+  object Boulder_Outcrop_Clusters                        10400 triangles  scenery
+  328760 vertices, 459278 faces
+  surface grid: 401 x 526
+  origin (-160.000, -210.000), step (0.8000, 0.8000) m
+  wooden ramps lifted onto the grid: 0 cells
+  grid coverage: 210926 of 210926 cells came from the surface directly
+  surface height range: -28.531 .. 65.856 m
+  scenery: 117834 vertices (39278 triangles)
+  trailhead marker boards put the start at (-8.22, -177.07)
+  spawn (-8.22, -177.07) at 62.19 m, ground ahead 54.60 / behind 63.43, yaw 0 deg
+wrote C:\Users\Netko Tamo\Documents\Trails\assets\downhill.map: 2.02 MB
+PASSED

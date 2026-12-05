@@ -1,0 +1,46 @@
+{
+	"sources" : 
+	[
+		{
+			"file" : "C:/Users/Netko Tamo/Documents/Trails/build/_deps/glfw-subbuild/CMakeFiles/glfw-populate"
+		},
+		{
+			"file" : "C:/Users/Netko Tamo/Documents/Trails/build/_deps/glfw-subbuild/CMakeFiles/42833e9161c199246f3ed76ea98cabf5/glfw-populate.rule"
+		},
+		{
+			"file" : "C:/Users/Netko Tamo/Documents/Trails/build/_deps/glfw-subbuild/CMakeFiles/2255e0dabca080c333fd7d726a91b4cf/glfw-populate-complete.rule"
+		},
+		{
+			"file" : "C:/Users/Netko Tamo/Documents/Trails/build/_deps/glfw-subbuild/CMakeFiles/3ba75873b2d8b51db22dfae3849bd0be/glfw-populate-build.rule"
+		},
+		{
+			"file" : "C:/Users/Netko Tamo/Documents/Trails/build/_deps/glfw-subbuild/CMakeFiles/3ba75873b2d8b51db22dfae3849bd0be/glfw-populate-configure.rule"
+		},
+		{
+			"file" : "C:/Users/Netko Tamo/Documents/Trails/build/_deps/glfw-subbuild/CMakeFiles/3ba75873b2d8b51db22dfae3849bd0be/glfw-populate-download.rule"
+		},
+		{
+			"file" : "C:/Users/Netko Tamo/Documents/Trails/build/_deps/glfw-subbuild/CMakeFiles/3ba75873b2d8b51db22dfae3849bd0be/glfw-populate-install.rule"
+		},
+		{
+			"file" : "C:/Users/Netko Tamo/Documents/Trails/build/_deps/glfw-subbuild/CMakeFiles/3ba75873b2d8b51db22dfae3849bd0be/glfw-populate-mkdir.rule"
+		},
+		{
+			"file" : "C:/Users/Netko Tamo/Documents/Trails/build/_deps/glfw-subbuild/CMakeFiles/3ba75873b2d8b51db22dfae3849bd0be/glfw-populate-patch.rule"
+		},
+		{
+			"file" : "C:/Users/Netko Tamo/Documents/Trails/build/_deps/glfw-subbuild/CMakeFiles/3ba75873b2d8b51db22dfae3849bd0be/glfw-populate-test.rule"
+		},
+		{
+			"file" : "C:/Users/Netko Tamo/Documents/Trails/build/_deps/glfw-subbuild/CMakeFiles/3ba75873b2d8b51db22dfae3849bd0be/glfw-populate-update.rule"
+		}
+	],
+	"target" : 
+	{
+		"labels" : 
+		[
+			"glfw-populate"
+		],
+		"name" : "glfw-populate"
+	}
+}

@@ -18,17 +18,20 @@ namespace {
 const char* kLitVertex = R"GLSL(#version 330 core
 layout(location = 0) in vec3 aPosition;
 layout(location = 1) in vec3 aColor;
+layout(location = 2) in vec3 aNormal;
 
 uniform mat4 uViewProjection;
 uniform mat4 uModel;
 
 out vec3 vWorldPos;
 out vec3 vColor;
+out vec3 vNormal;
 
 void main() {
   vec4 world = uModel * vec4(aPosition, 1.0);
   vWorldPos = world.xyz;
   vColor = aColor;
+  vNormal = mat3(uModel) * aNormal;  // every model here is rigid: no inverse-transpose needed
   gl_Position = uViewProjection * world;
 }
 )GLSL";
@@ -36,6 +39,7 @@ void main() {
 const char* kLitFragment = R"GLSL(#version 330 core
 in vec3 vWorldPos;
 in vec3 vColor;
+in vec3 vNormal;
 out vec4 fragColor;
 
 uniform mat4 uLightSpace;
@@ -76,10 +80,11 @@ float shadowFactor(vec3 worldPos, float ndl) {
   return sum / 9.0;
 }
 
-// Flat shading: the geometric normal comes from the screen-space derivatives of
-// the world position, so we never have to store or interpolate normals.
-vec3 flatNormal(vec3 worldPos) {
-  vec3 n = normalize(cross(dFdx(worldPos), dFdy(worldPos)));
+// Interpolated vertex normal, flipped to face the camera. The flip keeps the
+// look of the old screen-space normal on props whose winding we do not control,
+// and is a no-op on the up-facing terrain.
+vec3 surfaceNormal(vec3 worldPos) {
+  vec3 n = normalize(vNormal);
   if (dot(n, uCameraPos - worldPos) < 0.0) n = -n;
   return n;
 }
@@ -112,7 +117,7 @@ vec3 linearToSrgb(vec3 c) {
 }
 
 void main() {
-  vec3 n = flatNormal(vWorldPos);
+  vec3 n = surfaceNormal(vWorldPos);
 
   float ndl = max(dot(n, -uSunDirection), 0.0);
   float visibility = shadowFactor(vWorldPos, ndl);

@@ -1,0 +1,46 @@
+{
+	"sources" : 
+	[
+		{
+			"file" : "C:/Users/Netko Tamo/Documents/Trails/build/_deps/glm-subbuild/CMakeFiles/glm-populate"
+		},
+		{
+			"file" : "C:/Users/Netko Tamo/Documents/Trails/build/_deps/glm-subbuild/CMakeFiles/1b496a882220c50c48a9dbc3dd3e0a32/glm-populate.rule"
+		},
+		{
+			"file" : "C:/Users/Netko Tamo/Documents/Trails/build/_deps/glm-subbuild/CMakeFiles/4cb950a4e0e0716905c76a215fc1b6af/glm-populate-complete.rule"
+		},
+		{
+			"file" : "C:/Users/Netko Tamo/Documents/Trails/build/_deps/glm-subbuild/CMakeFiles/130136c911eb68b8ffac8349e34b1f86/glm-populate-build.rule"
+		},
+		{
+			"file" : "C:/Users/Netko Tamo/Documents/Trails/build/_deps/glm-subbuild/CMakeFiles/130136c911eb68b8ffac8349e34b1f86/glm-populate-configure.rule"
+		},
+		{
+			"file" : "C:/Users/Netko Tamo/Documents/Trails/build/_deps/glm-subbuild/CMakeFiles/130136c911eb68b8ffac8349e34b1f86/glm-populate-download.rule"
+		},
+		{
+			"file" : "C:/Users/Netko Tamo/Documents/Trails/build/_deps/glm-subbuild/CMakeFiles/130136c911eb68b8ffac8349e34b1f86/glm-populate-install.rule"
+		},
+		{
+			"file" : "C:/Users/Netko Tamo/Documents/Trails/build/_deps/glm-subbuild/CMakeFiles/130136c911eb68b8ffac8349e34b1f86/glm-populate-mkdir.rule"
+		},
+		{
+			"file" : "C:/Users/Netko Tamo/Documents/Trails/build/_deps/glm-subbuild/CMakeFiles/130136c911eb68b8ffac8349e34b1f86/glm-populate-patch.rule"
+		},
+		{
+			"file" : "C:/Users/Netko Tamo/Documents/Trails/build/_deps/glm-subbuild/CMakeFiles/130136c911eb68b8ffac8349e34b1f86/glm-populate-test.rule"
+		},
+		{
+			"file" : "C:/Users/Netko Tamo/Documents/Trails/build/_deps/glm-subbuild/CMakeFiles/130136c911eb68b8ffac8349e34b1f86/glm-populate-update.rule"
+		}
+	],
+	"target" : 
+	{
+		"labels" : 
+		[
+			"glm-populate"
+		],
+		"name" : "glm-populate"
+	}
+}
