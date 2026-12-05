@@ -160,8 +160,11 @@ void buildBikeWheelMesh(MeshData& out) {
 }
 
 glm::mat4 bikeFrameMatrix(const Bike& bike) {
+  // The model is rendered smaller than its physics size so the trails read as
+  // wider. Scale is applied around the chassis origin (the centre of mass).
   return glm::translate(glm::mat4(1.0f), bike.position()) *
-         glm::mat4_cast(bike.orientation());
+         glm::mat4_cast(bike.orientation()) *
+         glm::scale(glm::mat4(1.0f), glm::vec3(bike::kModelScale));
 }
 
 glm::mat4 bikeRiderMatrix(const Bike& bike) {

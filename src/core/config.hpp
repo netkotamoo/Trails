@@ -100,6 +100,10 @@ inline constexpr float kWheelBase     = 1.16f;   // front axle to rear axle (m)
 inline constexpr float kWheelRadius   = 0.34f;
 inline constexpr float kWheelWidth    = 0.07f;
 inline constexpr float kMass          = 95.0f;   // bike + rider (kg)
+/** Visual scale of the bike+rider model. Physics stays at 1:1; shrinking the
+ *  model makes the world (trail width, features) read as bigger without
+ *  changing the ride. 0.75 = 25% smaller. */
+inline constexpr float kModelScale    = 0.75f;
 inline constexpr float kZAxleOffset   = kWheelBase * 0.5f;
 // Raycast suspension, per wheel.
 inline constexpr float kSusRestLength = 0.17f;   // mount above axle, fully extended
@@ -112,14 +116,21 @@ inline constexpr float kMountY        = kAxleY + kSusRestLength;
 inline constexpr float kPitchInertia  = 26.0f;   // kg*m^2 about the axle line
 
 // Pedal / brake / steering authority.
-inline constexpr float kPedalForce    = 900.0f;  // N at the contact patch
-inline constexpr float kBrakeForce    = 2100.0f;
-inline constexpr float kRollResist    = 22.0f;   // N per m/s of forward speed
-inline constexpr float kAirDrag       = 0.42f;   // N per (m/s)^2
+// The drive is modelled as a torque-limited bottom end that falls over to a
+// power-limited top end: below kPedalCrossover the tyre pushes with a constant
+// force, and above it the force drops as power/velocity. This is what makes the
+// bike leap off the line but visibly run out of grunt by 80 km/h instead of
+// accelerating at the same rate all the way to the cap.
+inline constexpr float kPedalForce    = 1000.0f; // N at the contact patch (low end)
+inline constexpr float kPedalPower    = 12000.0f;// W, sustained power at the tyre
+inline constexpr float kPedalCrossover = kPedalPower / kPedalForce;  // m/s, force->power
+inline constexpr float kBrakeForce    = 2400.0f;
+inline constexpr float kRollResist    = 10.0f;   // N per m/s of forward speed
+inline constexpr float kAirDrag       = 0.50f;   // N per (m/s)^2
 inline constexpr float kMaxSteerRate  = 2.7f;    // rad/s at low speed
 inline constexpr float kMinSteerRate  = 0.85f;   // rad/s at top speed
 inline constexpr float kLeanMax       = 0.72f;   // rad, full lean-in
-inline constexpr float kMaxSpeed      = 30.0f;   // m/s, soft cap on the terrain
+inline constexpr float kMaxSpeed      = 25.0f;   // m/s (90 km/h), soft cap on the terrain
 inline constexpr float kSpinAuthority = 6.0f;    // rad/s^2 in the air
 inline constexpr float kSettleRate    = 9.0f;    // 1/s, ground pose settling
 // Attitude spring: converts weight transfer (N*m) into a pitch angle.
@@ -128,25 +139,29 @@ inline constexpr float kPitchRate     = 13.0f;   // 1/s, pitch offset responsive
 inline constexpr float kPitchDamping  = 0.72f;   // damping ratio of that spring
 inline constexpr float kPitchClamp    = 0.24f;   // rad, never more than this
 // Tyre grip against sideways slide, in 1/s of lateral velocity killed.
-inline constexpr float kGripLowSpeed  = 11.5f;
-inline constexpr float kGripHighSpeed = 4.5f;
+inline constexpr float kGripLowSpeed  = 18.0f;
+inline constexpr float kGripHighSpeed = 8.0f;
+/** Clamp on the lateral velocity fed to the grip model, in m/s. Higher means
+ *  big slides scrub off harder instead of skating across the dirt. */
+inline constexpr float kGripSideClamp = 18.0f;
 
 // --- Steep ground -----------------------------------------------------------
 // A tyre can only put power down and hold a line up to a certain grade; past
 // that the dirt takes over. Both angles are measured between the ground normal
 // and world up, so 0 is flat ground and pi/2 is a vertical wall.
 /** Traction starts fading here. Below it the bike rides exactly as it did. */
-inline constexpr float kGripSlope     = 0.70f;  // rad, about 40 deg
+inline constexpr float kGripSlope     = 0.95f;  // rad, about 54 deg
 /** At and past this the bike cannot hold: no drive left, and it slides. */
-inline constexpr float kMaxRideSlope  = 1.00f;  // rad, about 57 deg
+inline constexpr float kMaxRideSlope  = 1.35f;  // rad, about 77 deg (wallrides)
 /** Extra rolling resistance per unit of steepness - the dirt taking it back. */
-inline constexpr float kSlopeRollGain = 1.6f;
+inline constexpr float kSlopeRollGain = 1.2f;
 /**
  * Extra pull down the fall line at full steepness, as a fraction of g. It sits
  * on top of the gravity the bike already feels, so it only has to be enough to
- * make the bike clear a wall rather than balance on it.
+ * make the bike clear a wall rather than balance on it. Lowered now that
+ * wallrides are rideable: too much slide yanks the bike sideways off the bank.
  */
-inline constexpr float kSlopeSlide    = 0.6f;
+inline constexpr float kSlopeSlide    = 0.30f;
 
 // --- Milestone 3: riding feel ----------------------------------------------
 // Mid-air control. The player commands an angular *rate* per axis; the chassis
@@ -176,9 +191,9 @@ inline constexpr float kAirPitchDeadzone = 0.25f;
 // Preload jump: hold to squash the springs, release to pop. The release is an
 // impulse rather than a modelled spring rebound - it is far easier to make
 // repeatable at 15 or 30 m/s, which is what "feels good" needs.
-inline constexpr float kPreloadAccel     = 16.0f;   // m/s^2 pushed into the ground
+inline constexpr float kPreloadAccel     = 12.0f;   // m/s^2 pushed into the ground
 inline constexpr float kPreloadChargeTime = 0.30f;  // s to a full charge
-inline constexpr float kJumpSpeed        = 6.4f;    // m/s of pop at full charge
+inline constexpr float kJumpSpeed        = 4.6f;    // m/s of pop at full charge
 inline constexpr float kMinJumpCharge    = 0.05f;   // ignore taps shorter than this
 
 // Tuck: rider gets low, so less drag and a higher terminal speed.
@@ -268,7 +283,11 @@ inline constexpr float kPosLag        = 7.5f;   // 1/s exponential smoothing
  */
 inline constexpr float kHeadingRate   = 6.0f;
 inline constexpr float kFovBase       = 60.0f;
-inline constexpr float kFovSpeedGain  = 13.0f;  // extra degrees at top speed
+inline constexpr float kFovSpeedGain  = 22.0f;  // extra degrees at top speed
+/** Forward speed (m/s) above which the FOV starts widening. 11.1 m/s = 40 km/h,
+ *  so below that the view stays tight and the speed reads as real effort; above
+ *  it the lens opens up to sell the pace. */
+inline constexpr float kFovSpeedStart = 11.1f;
 inline constexpr float kShakeDecay    = 6.0f;
 }  // namespace camera
 

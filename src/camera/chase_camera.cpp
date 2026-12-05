@@ -108,7 +108,11 @@ void ChaseCamera::update(const Bike& bike, float dt) {
   // The aim point responds a touch faster, so the rider stays framed in corners.
   lookTarget_ = math::damp(lookTarget_, pose.lookTarget, camera::kPosLag * 1.4f, dt);
 
-  const float speedNorm = clamp01(bike.speed() / bike::kMaxSpeed);
+  // FOV stays tight until 40 km/h so low speed reads as effort, then opens up
+  // with speed to sell the pace.
+  const float fovSpeed = std::max(0.0f, bike.speed() - camera::kFovSpeedStart);
+  const float fovRange = std::max(1.0f, bike::kMaxSpeed - camera::kFovSpeedStart);
+  const float speedNorm = clamp01(fovSpeed / fovRange);
   const float targetFov = camera::kFovBase + camera::kFovSpeedGain * speedNorm;
   fov_ = math::damp(fov_, targetFov, 3.0f, dt);
 

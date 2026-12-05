@@ -628,7 +628,11 @@ void Bike::step(const BikeInput& input, float dt) {
     const float drive = 1.0f - steep;
 
     if (throttle > 0.0f) {
-      accel += groundFwd * (throttle * bike::kPedalForce * drive / bike::kMass);
+      // Torque-limited at the bottom (constant force), power-limited on top
+      // (force = power / velocity). The crossover is where the two meet.
+      const float vForward = std::max(std::abs(vF), 0.5f);
+      const float driveForce = std::min(bike::kPedalForce, bike::kPedalPower / vForward);
+      accel += groundFwd * (throttle * driveForce * drive / bike::kMass);
     } else if (throttle < 0.0f && std::abs(vF) > 0.05f) {
       // Brakes always oppose the direction of travel.
       const float direction = vF > 0.0f ? 1.0f : -1.0f;
@@ -657,7 +661,7 @@ void Bike::step(const BikeInput& input, float dt) {
     // drift a little instead of railing.
     const float speedNorm = clamp01(std::abs(vF) / bike::kMaxSpeed);
     const float grip = lerp(bike::kGripLowSpeed, bike::kGripHighSpeed, speedNorm);
-    accel += groundRight * (-clamp(vR, -10.0f, 10.0f) * grip);
+    accel += groundRight * (-clamp(vR, -bike::kGripSideClamp, bike::kGripSideClamp) * grip);
   }
 
   // --- 3. Preload jump -----------------------------------------------------
@@ -700,14 +704,6 @@ void Bike::step(const BikeInput& input, float dt) {
       const float intoFace = glm::dot(velocity_, upHill);
       if (intoFace > 0.0f) velocity_ -= upHill * intoFace;
     }
-  }
-
-  const float speedCap = bike::kMaxSpeed * (tucked_ ? bike::kTuckSpeedGain : 1.0f);
-  const float horizontalSpeed = speed();
-  if (horizontalSpeed > speedCap) {
-    const float scale = speedCap / horizontalSpeed;
-    velocity_.x *= scale;
-    velocity_.z *= scale;
   }
 
   position_ += velocity_ * dt;
@@ -761,13 +757,18 @@ void Bike::step(const BikeInput& input, float dt) {
 
   // --- 9. Safety net: the chassis can never end up under the terrain -------
   {
-    // The floor is measured under the chassis itself, not under the two axles.
-    // The axle further uphill stands on higher ground, so taking the higher of
-    // the two lifted the floor above the normal ride height: on any real grade
-    // the net then fired on every frame the bike spent simply riding, and it
-    // answered by cancelling the descent outright. That is what punched the bike
-    // off the hill and left it porpoising down the fall line at speed.
-    const float groundY = terrain::height(position_.x, position_.z);
+    float groundY = terrain::height(position_.x, position_.z);
+    // On a bridge edge one wheel may still sit on the deck while the chassis
+    // has drifted over the drop; taking that wheel's contact as the floor keeps
+    // the chassis up on the last wheel instead of punching through the railing.
+    // But a wheel that has simply rolled onto a small bump must not jack the
+    // chassis into the air - only a contact clearly above the chassis ground is
+    // treated as a drop-off edge, not a metre-scale lump in the terrain.
+    for (int i = 0; i < 2; ++i) {
+      if (wheels_[i].grounded && wheels_[i].contactPoint.y - groundY > 1.5f) {
+        groundY = wheels_[i].contactPoint.y;
+      }
+    }
     const float minY = groundY + (kRayLength - bike::kSusMaxTravel) - bike::kMountY;
     if (position_.y < minY) {
       position_.y = minY;
@@ -805,6 +806,15 @@ void Bike::step(const BikeInput& input, float dt) {
 
   const float spd = speed();
   if (spd > topSpeed_) topSpeed_ = spd;
+
+  // --- Arcade speed cap, applied last so the safety net's tangent projection
+  // cannot push horizontal speed back over the limit. -----------------------
+  const float speedCap = bike::kMaxSpeed * (tucked_ ? bike::kTuckSpeedGain : 1.0f);
+  if (spd > speedCap) {
+    const float scale = speedCap / spd;
+    velocity_.x *= scale;
+    velocity_.z *= scale;
+  }
 }
 
 }  // namespace trails
