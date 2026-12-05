@@ -120,14 +120,14 @@ inline constexpr float kMountY        = kAxleY + kSusRestLength;
 inline constexpr float kPitchInertia  = 26.0f;   // kg*m^2 about the axle line
 
 // Pedal / brake / steering authority.
-// The drive is modelled as a torque-limited bottom end that falls over to a
-// power-limited top end: below kPedalCrossover the tyre pushes with a constant
-// force, and above it the force drops as power/velocity. The numbers are picked
-// so pedalling is *human*: the low end pulls away gently (about 2 m/s^2) and the
-// power ceiling caps pedal-only speed near 30 km/h on the flat. Speed above that
+// Strong legs, capped legs. The low end (kPedalForce) is what you feel pulling
+// away - it is set strong so pedalling feels powerful, not handicapped. The top
+// end is power-limited (force = kPedalPower / speed), and kPedalPower is picked
+// so a pedal on the flat holds about 27 km/h and no more: the drive tapers away
+// smoothly as you approach it rather than hitting a wall. Everything past that
 // has to come from gravity down a grade, which is the point of the hill.
-inline constexpr float kPedalForce    = 200.0f;  // N at the contact patch (low end)
-inline constexpr float kPedalPower    = 1100.0f; // W, sustained power at the tyre
+inline constexpr float kPedalForce    = 400.0f;  // N at the contact patch (low end)
+inline constexpr float kPedalPower    = 900.0f;  // W, sustained power at the tyre
 inline constexpr float kPedalCrossover = kPedalPower / kPedalForce;  // m/s, force->power
 inline constexpr float kBrakeForce    = 2600.0f;
 inline constexpr float kRollResist    = 11.0f;   // N per m/s of forward speed
