@@ -41,10 +41,10 @@ inline constexpr float kFinishZ    =  kLength * 0.5f;  // bottom of the hill
 //     double does not, and the landing is judged clean rather than a slam.
 inline constexpr float kJumpX        = 0.0f;
 inline constexpr float kJumpStartZ   = -74.0f;  // foot of the kicker
-inline constexpr float kJumpRampLen  = 16.0f;   // quadratic kicker, up to the lip
+inline constexpr float kJumpRampLen  = 12.0f;   // quadratic kicker, up to the lip
 inline constexpr float kJumpTableLen = 32.0f;   // flat deck the flight sails over
 inline constexpr float kJumpLandLen  = 20.0f;   // landing ramp, back to grade
-inline constexpr float kJumpHeight   = 2.25f;   // deck height above grade (m)
+inline constexpr float kJumpHeight   = 3.60f;   // deck height above grade (m)
 inline constexpr float kJumpHalfWidth = 6.0f;   // flat riding surface either side of x
 inline constexpr float kJumpFadeX    = 6.0f;    // blend out to the untouched hill
 inline constexpr float kJumpLipZ     = kJumpStartZ + kJumpRampLen;
@@ -105,11 +105,15 @@ inline constexpr float kMass          = 95.0f;   // bike + rider (kg)
  *  changing the ride. 0.75 = 25% smaller. */
 inline constexpr float kModelScale    = 0.75f;
 inline constexpr float kZAxleOffset   = kWheelBase * 0.5f;
-// Raycast suspension, per wheel.
-inline constexpr float kSusRestLength = 0.17f;   // mount above axle, fully extended
-inline constexpr float kSusMaxTravel  = 0.13f;   // bump travel
-inline constexpr float kSusStiffness  = 9000.0f; // N/m
-inline constexpr float kSusDamping    = 950.0f;  // N/(m/s)
+// Raycast suspension, per wheel. Soft and long-travel: the chassis has to lag
+// the ground visibly so the bike reads as sprung rather than as a rigid box
+// glued to the surface. Stiff springs with almost no travel were the reason it
+// looked like a collision box - the wheels barely moved and the frame tracked
+// every lump instantly.
+inline constexpr float kSusRestLength = 0.24f;   // mount above axle, fully extended
+inline constexpr float kSusMaxTravel  = 0.20f;   // bump travel
+inline constexpr float kSusStiffness  = 5200.0f; // N/m
+inline constexpr float kSusDamping    = 680.0f;  // N/(m/s)
 // Axle line sits this far below the centre of mass.
 inline constexpr float kAxleY         = -0.78f;
 inline constexpr float kMountY        = kAxleY + kSusRestLength;
@@ -118,11 +122,12 @@ inline constexpr float kPitchInertia  = 26.0f;   // kg*m^2 about the axle line
 // Pedal / brake / steering authority.
 // The drive is modelled as a torque-limited bottom end that falls over to a
 // power-limited top end: below kPedalCrossover the tyre pushes with a constant
-// force, and above it the force drops as power/velocity. This is what makes the
-// bike leap off the line but visibly run out of grunt by 80 km/h instead of
-// accelerating at the same rate all the way to the cap.
-inline constexpr float kPedalForce    = 520.0f;  // N at the contact patch (low end)
-inline constexpr float kPedalPower    = 9500.0f; // W, sustained power at the tyre
+// force, and above it the force drops as power/velocity. The numbers are picked
+// so pedalling is *human*: the low end pulls away gently (about 2 m/s^2) and the
+// power ceiling caps pedal-only speed near 30 km/h on the flat. Speed above that
+// has to come from gravity down a grade, which is the point of the hill.
+inline constexpr float kPedalForce    = 200.0f;  // N at the contact patch (low end)
+inline constexpr float kPedalPower    = 1100.0f; // W, sustained power at the tyre
 inline constexpr float kPedalCrossover = kPedalPower / kPedalForce;  // m/s, force->power
 inline constexpr float kBrakeForce    = 2600.0f;
 inline constexpr float kRollResist    = 11.0f;   // N per m/s of forward speed
@@ -193,7 +198,7 @@ inline constexpr float kAirPitchDeadzone = 0.25f;
 // repeatable at 15 or 30 m/s, which is what "feels good" needs.
 inline constexpr float kPreloadAccel     = 9.0f;    // m/s^2 pushed into the ground
 inline constexpr float kPreloadChargeTime = 0.30f;  // s to a full charge
-inline constexpr float kJumpSpeed        = 4.5f;    // m/s of pop at full charge
+inline constexpr float kJumpSpeed        = 4.7f;    // m/s of pop at full charge
 inline constexpr float kMinJumpCharge    = 0.05f;   // ignore taps shorter than this
 
 // Tuck: rider gets low, so less drag and a higher terminal speed.
