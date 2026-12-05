@@ -202,7 +202,7 @@ inline constexpr float kJumpSpeed        = 4.7f;    // m/s of pop at full charge
 /** Forward push along the ground on release, in m/s at full charge. This is a
  *  bunny hop, not a pogo: it extends how far a jump carries without asking for
  *  a taller pop, so gaps are cleared with reach rather than raw height. */
-inline constexpr float kJumpForward      = 2.2f;    // m/s of forward push
+inline constexpr float kJumpForward      = 2.4f;    // m/s of forward push
 inline constexpr float kMinJumpCharge    = 0.05f;   // ignore taps shorter than this
 
 // Tuck: rider gets low, so less drag and a higher terminal speed.
