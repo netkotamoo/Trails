@@ -1,19 +1,1 @@
-# CMake / MSVC build tree (includes the FetchContent copies of GLFW and glm)
-build/
 
-# IDE and editor leftovers
-.vs/
-.vscode/
-*.user
-
-# Source art. The compact assets/*.map files that the game actually loads are
-# generated from these by the offline baker and ARE tracked; the 23 MB OBJ/GLB
-# originals they came from are not.
-/TRAILS_*.obj
-/TRAILS_*.glb
-
-# Reference audio, used to judge the synthesised bike sound. Never shipped.
-/freesound_community-*.mp3
-
-*.log
-.DS_Store
