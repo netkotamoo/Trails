@@ -631,7 +631,13 @@ void Bike::step(const BikeInput& input, float dt) {
       // Torque-limited at the bottom (constant force), power-limited on top
       // (force = power / velocity). The crossover is where the two meet.
       const float vForward = std::max(std::abs(vF), 0.5f);
-      const float driveForce = std::min(bike::kPedalForce, bike::kPedalPower / vForward);
+      float driveForce = std::min(bike::kPedalForce, bike::kPedalPower / vForward);
+      // The legs stop helping at kPedalSpeedCap (45 km/h). Fade it out over the
+      // last fraction so the cut is firm without flickering on and off at the
+      // limit. Gravity can still push the bike past this on a descent.
+      const float capFade =
+          clamp01((bike::kPedalSpeedCap - vF) / bike::kPedalCapFade);
+      driveForce *= capFade;
       accel += groundFwd * (throttle * driveForce * drive / bike::kMass);
     } else if (throttle < 0.0f && std::abs(vF) > 0.05f) {
       // Brakes always oppose the direction of travel.

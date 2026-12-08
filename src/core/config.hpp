@@ -122,13 +122,19 @@ inline constexpr float kPitchInertia  = 26.0f;   // kg*m^2 about the axle line
 // Pedal / brake / steering authority.
 // Strong legs, capped legs. The low end (kPedalForce) is what you feel pulling
 // away - it is set strong so pedalling feels powerful, not handicapped. The top
-// end is power-limited (force = kPedalPower / speed), and kPedalPower is picked
-// so a pedal on the flat holds about 27 km/h and no more: the drive tapers away
-// smoothly as you approach it rather than hitting a wall. Everything past that
-// has to come from gravity down a grade, which is the point of the hill.
+// end is power-limited (force = kPedalPower / speed), and kPedalPower is set at
+// three times what it used to be, so the rider can now wind the bike up hard and
+// hold real pace on the flat. The legs then stop helping at kPedalSpeedCap
+// (45 km/h): a firm cap, not a taper to nowhere. Anything past that has to come
+// from gravity down a grade - which is the point of the hill.
 inline constexpr float kPedalForce    = 400.0f;  // N at the contact patch (low end)
-inline constexpr float kPedalPower    = 900.0f;  // W, sustained power at the tyre
+inline constexpr float kPedalPower    = 2700.0f; // W, sustained power at the tyre (3x)
 inline constexpr float kPedalCrossover = kPedalPower / kPedalForce;  // m/s, force->power
+/** Forward speed at which the legs stop driving, in m/s. 12.5 = 45 km/h. */
+inline constexpr float kPedalSpeedCap = 12.5f;
+/** m/s over which the drive fades to nothing at the cap, so the cut is firm but
+ *  not a jolt (it also stops the drive flickering on/off right at the limit). */
+inline constexpr float kPedalCapFade  = 0.6f;
 inline constexpr float kBrakeForce    = 2600.0f;
 inline constexpr float kRollResist    = 11.0f;   // N per m/s of forward speed
 inline constexpr float kAirDrag       = 0.55f;   // N per (m/s)^2
@@ -292,10 +298,16 @@ inline constexpr float kPosLag        = 7.5f;   // 1/s exponential smoothing
  */
 inline constexpr float kHeadingRate   = 6.0f;
 inline constexpr float kFovBase       = 57.0f;  // the tight, "zoomed" look at low speed
-inline constexpr float kFovSpeedGain  = 23.0f;  // extra degrees at top speed
+/** FOV widens super-linearly with speed and never levels off, so the faster you
+ *  go the more the view warps - the point is to feel like you are going too
+ *  fast, not to settle at a "fast" look. Degrees per (m/s) of speed over the
+ *  threshold, linear plus a squared term for the runaway bend. */
+inline constexpr float kFovGainLin    = 0.75f;  // deg per m/s, the base slope
+inline constexpr float kFovGainQuad   = 0.020f; // deg per (m/s)^2, the ramp-up
+/** Sanity ceiling so a freak speed cannot spin the lens to a fisheye. */
+inline constexpr float kFovMax        = 110.0f;
 /** Forward speed (m/s) above which the FOV starts widening. 3 m/s = about
- *  10 km/h, so crawling or rolling slowly keeps the tight base lens ("zoom"),
- *  and by 30 km/h the view is already noticeably wider. */
+ *  10 km/h, so crawling or rolling slowly keeps the tight base lens ("zoom"). */
 inline constexpr float kFovSpeedStart = 3.0f;
 inline constexpr float kShakeDecay    = 6.0f;
 }  // namespace camera
