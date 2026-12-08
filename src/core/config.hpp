@@ -140,6 +140,14 @@ inline constexpr float kRollResist    = 11.0f;   // N per m/s of forward speed
 inline constexpr float kAirDrag       = 0.55f;   // N per (m/s)^2
 inline constexpr float kMaxSteerRate  = 2.7f;    // rad/s at low speed
 inline constexpr float kMinSteerRate  = 0.85f;   // rad/s at top speed
+/** How much of the low-speed steer rate survives at a dead stop. A real bike
+ *  cannot pivot parked - a wheel that is not rolling points nowhere - but a game
+ *  one has to, or a stopped rider can only roll blind before they can aim. This
+ *  is the arcade allowance: 0 makes the bars dead at a standstill, 1 gives full
+ *  low-speed authority. Rolling authority takes back over as the bike moves, so
+ *  at pace the ordinary speed-gated steering rules. Ground only - in the air the
+ *  spin axis owns yaw. */
+inline constexpr float kStandstillSteer = 0.45f;
 inline constexpr float kLeanMax       = 0.72f;   // rad, full lean-in
 inline constexpr float kMaxSpeed      = 25.0f;   // m/s (90 km/h), soft cap on the terrain
 inline constexpr float kSpinAuthority = 6.0f;    // rad/s^2 in the air
@@ -209,6 +217,12 @@ inline constexpr float kJumpSpeed        = 4.7f;    // m/s of pop at full charge
  *  bunny hop, not a pogo: it extends how far a jump carries without asking for
  *  a taller pop, so gaps are cleared with reach rather than raw height. */
 inline constexpr float kJumpForward      = 2.4f;    // m/s of forward push
+/** Forward speed at which the hop's forward push has faded to nothing, in m/s.
+ *  The push is reach, not thrust: it exists to stretch a gap from a slow roll.
+ *  At pace the bike already carries that reach, so adding it there only spiked
+ *  the speedo a few km/h every time the rider hopped. At and above this speed a
+ *  hop adds no forward speed at all. */
+inline constexpr float kJumpForwardFadeSpeed = 7.0f;
 inline constexpr float kMinJumpCharge    = 0.05f;   // ignore taps shorter than this
 
 // Tuck: rider gets low, so less drag and a higher terminal speed.
@@ -218,6 +232,14 @@ inline constexpr float kTuckSpeedGain    = 1.15f;
 // --- Landing judgement: the three-factor rule -------------------------------
 /** Hops shorter than this are not judged at all. */
 inline constexpr float kLandingMinAirTime = 0.12f;
+/** Fraction of the fall's closing speed the suspension eats on touchdown. 0.9
+ *  leaves a tenth to rebound on, so a landing plants and squats instead of the
+ *  chassis skimming straight on through - but it is not a dead stop either. */
+inline constexpr float kLandingAbsorb     = 0.90f;
+/** Closing speed, m/s, that reads as a heavy landing for the nose-down kick. */
+inline constexpr float kLandingHeavyImpact = 8.0f;
+/** Nose-down pitch rate the landing throws onto the front wheel, rad/s. */
+inline constexpr float kLandingPitchKick  = 1.6f;
 // The six crash thresholds the rule is judged against are deliberately not here
 // any more: the player chooses how punishing they are from the settings screen,
 // so they live in tuning.hpp instead. `tuning::Level::kHarsh` is byte for byte

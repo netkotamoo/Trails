@@ -293,6 +293,29 @@ int runSelfTest() {
            "lean " + number(bike.leanAngle()) + " rad");
   }
 
+  // --- Turning on the spot -------------------------------------------------
+  {
+    // Two bikes parked on the same slope, one steering and one not: gravity
+    // creeps both downhill identically, so the only thing between them is the
+    // steering - which is exactly what "turn while stopped" has to prove.
+    Bike still;
+    Bike steered;
+    still.reset(terrain::spawnPoint(), 0.0f);
+    steered.reset(terrain::spawnPoint(), 0.0f);
+    const BikeInput parked;         // no throttle: the rider is not pedalling
+    BikeInput turn = parked;
+    turn.steer = 1.0f;              // full right lock
+    for (int i = 0; i < 60; ++i) {  // 0.5 s
+      still.step(parked, sim::kFixedDt);
+      steered.step(turn, sim::kFixedDt);
+    }
+    // Steering right drives yaw down, so the steered bike ends up behind it.
+    const float turned = still.yaw() - steered.yaw();
+    report("a parked bike can still be turned on the spot", turned > 0.15f,
+           "steered " + number(turned) + " rad off the parked bike, speed " +
+               number(steered.speed()) + " m/s");
+  }
+
   // --- Reset ---------------------------------------------------------------
   {
     Bike bike;

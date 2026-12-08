@@ -714,7 +714,13 @@ void Bike::step(const BikeInput& input, float dt) {
       // Up for the pop, and forward along the ground for the reach: the hop
       // carries over a gap rather than dropping back down where it started.
       velocity_ += groundUp * (bike::kJumpSpeed * preloadCharge_);
-      velocity_ += groundFwd * (bike::kJumpForward * preloadCharge_);
+      // But the reach is not thrust: it fades out with how fast the bike is
+      // already rolling, so a hop from a crawl still stretches the gap while one
+      // at pace - where the reach is already there - adds no forward speed and
+      // leaves the speedo alone.
+      const float reach =
+          clamp01(1.0f - std::abs(vF) / bike::kJumpForwardFadeSpeed);
+      velocity_ += groundFwd * (bike::kJumpForward * preloadCharge_ * reach);
     }
     preloadCharge_ = 0.0f;
   }
@@ -751,11 +757,15 @@ void Bike::step(const BikeInput& input, float dt) {
 
   // --- 5. Steering ---------------------------------------------------------
   {
-    // A bike steers by pointing its front wheel, and a wheel that is not rolling
-    // cannot point anything anywhere - a parked bike just falls over. So steering
-    // authority fades in with ground speed: dead while stopped, full by a walking
-    // pace. This is what stops the bike pirouetting on the spot.
-    const float speedAuthority = smoothstep(0.0f, 3.0f, std::abs(vF));
+    // A moving bike steers by pointing its front wheel, and authority winds in
+    // with ground speed: dead while stopped, full by a walking pace. But a
+    // parked bike that cannot point anywhere is no fun to play, so a standing
+    // start keeps an arcade allowance of the bars (kStandstillSteer) - enough to
+    // walk the bike round on the spot. Rolling authority takes back over as soon
+    // as the bike is actually moving, so this only touches the stopped case.
+    const float rolling = smoothstep(0.0f, 3.0f, std::abs(vF));
+    const float standstill = airborne_ ? 0.0f : bike::kStandstillSteer;
+    const float speedAuthority = std::max(rolling, standstill);
     // The key is on or off, but real bars wind on over a moment, so the input is
     // slewed: a flick gives a gentle nudge rather than an instant full-lock smack.
     steerSmooth_ = damp(steerSmooth_, steerInput, 6.0f, dt);
@@ -852,6 +862,23 @@ void Bike::step(const BikeInput& input, float dt) {
         return;
       }
       bankPending();
+    }
+  }
+
+  // --- 10b. The suspension eats the landing --------------------------------
+  // A clean touchdown is the springs taking the rider's fall, not the chassis
+  // floating on through it. Only the part of the arrival that drives into the
+  // surface is handed over, and almost all of it is absorbed, so the bike squats
+  // and plants; the tenth left over rebounds a little so it still feels alive.
+  // This runs after the judgement, so it can never soften a crash.
+  if (landed && airTimeAtTouchdown > bike::kLandingMinAirTime) {
+    const float closing = -glm::dot(velocity_, groundNormal_);
+    if (closing > 0.0f) {
+      velocity_ += groundNormal_ * (closing * bike::kLandingAbsorb);
+      // The weight lands on the front wheel: a nose-down kick proportional to
+      // how hard it came down, which the pitch spring then settles out.
+      pitchOffsetRate_ += clamp01(closing / bike::kLandingHeavyImpact) *
+                          bike::kLandingPitchKick;
     }
   }
 
