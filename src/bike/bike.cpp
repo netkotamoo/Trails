@@ -651,7 +651,14 @@ void Bike::step(const BikeInput& input, float dt) {
 
   glm::vec3 accel(0.0f, -sim::kGravity, 0.0f);
 
-  if (!airborne_) {
+  // Everything the dirt does to the bike - drive, brakes, rolling resistance,
+  // the fall-line pull, tyre grip - needs a wheel actually on it. The smoothed
+  // `airborne_` flag keeps `grounded` for a grace window after the ray drops
+  // out (see above), which is right for the trick and landing logic but wrong
+  // here: it let a hop keep pedalling for a tenth of a second in mid-air, which
+  // is where the "a jump hands out free km/h" complaint came from. Real contact
+  // (hadContact) is the honest gate.
+  if (!airborne_ && hadContact) {
     // Losing the slope costs the tyre its drive: past a grade it can hold, a
     // pedal is worth less and less, and at the ride limit there is no drive
     // left at all.
@@ -711,16 +718,11 @@ void Bike::step(const BikeInput& input, float dt) {
   }
   if (preloadHeld_ && !input.preload) {
     if (!airborne_ && preloadCharge_ >= bike::kMinJumpCharge) {
-      // Up for the pop, and forward along the ground for the reach: the hop
-      // carries over a gap rather than dropping back down where it started.
-      velocity_ += groundUp * (bike::kJumpSpeed * preloadCharge_);
-      // But the reach is not thrust: it fades out with how fast the bike is
-      // already rolling, so a hop from a crawl still stretches the gap while one
-      // at pace - where the reach is already there - adds no forward speed and
-      // leaves the speedo alone.
-      const float reach =
-          clamp01(1.0f - std::abs(vF) / bike::kJumpForwardFadeSpeed);
-      velocity_ += groundFwd * (bike::kJumpForward * preloadCharge_ * reach);
+      // Straight up, in world space. A hop is a pop, not a push: it must leave
+      // the ground speed exactly as it found it. Popping along the ground
+      // normal used to shove the bike down the fall line - a slope's normal
+      // leans downhill - so every hop on a descent handed out free km/h.
+      velocity_ += kWorldUp * (bike::kJumpSpeed * preloadCharge_);
     }
     preloadCharge_ = 0.0f;
   }

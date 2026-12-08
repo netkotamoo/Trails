@@ -433,6 +433,53 @@ int runSelfTest() {
            "peak " + number(peakClearance) + " m, rest height " + number(restHeight) + " m");
   }
 
+  // --- A hop must not change the speed you already had ---------------------
+  // The complaint this guards against: hopping spiked the speedo by 8-15 km/h,
+  // which turns a bunny hop into free acceleration. A hop is a pop, not a push,
+  // so the ground speed either side of it has to match.
+  {
+    struct HopRun {
+      float gain = 0.0f;  // peak speed minus the speed at release
+      int airFrames = 0;  // frames the wheels stayed off the dirt
+      int peakFrame = 0;  // which frame the peak landed on
+    };
+    const auto hopGain = [&](int runIn) {
+      Bike bike;
+      bike.reset(terrain::spawnPoint(), 0.0f);
+      BikeInput drive;
+      drive.throttle = 1.0f;
+      for (int i = 0; i < runIn; ++i) bike.step(drive, sim::kFixedDt);
+
+      BikeInput charge = drive;
+      charge.preload = true;
+      for (int i = 0; i < 48; ++i) bike.step(charge, sim::kFixedDt);  // full charge
+
+      HopRun run;
+      const float before = bike.speed();
+      float peak = before;
+      for (int i = 0; i < 96; ++i) {  // release, then fly it out
+        bike.step(drive, sim::kFixedDt);
+        const float s = bike.speed();
+        if (s > peak) {
+          peak = s;
+          run.peakFrame = i;
+        }
+        if (bike.airborne()) ++run.airFrames;
+      }
+      run.gain = peak - before;
+      return run;
+    };
+
+    const HopRun crawl = hopGain(90);  // just rolling
+    const HopRun fast = hopGain(720);  // up to speed down the hill
+    report("a hop never adds forward speed",
+           crawl.gain < 0.5f && fast.gain < 0.5f,
+           "gain " + number(crawl.gain * 3.6f) + " km/h rolling (peak f" +
+               integer(crawl.peakFrame) + ", air " + integer(crawl.airFrames) +
+               "/96), " + number(fast.gain * 3.6f) + " km/h at speed (peak f" +
+               integer(fast.peakFrame) + ", air " + integer(fast.airFrames) + "/96)");
+  }
+
   // --- Milestone 3: mid-air control ----------------------------------------
   {
     const Bike neutral = jumpWith(BikeInput{});
