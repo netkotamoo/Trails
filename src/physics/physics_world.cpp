@@ -16,6 +16,10 @@
 #include <Jolt/Physics/Body/BodyInterface.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
+#include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Collision/Shape/Shape.h>
+#include <Jolt/Physics/Collision/ShapeCast.h>
+#include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Geometry/IndexedTriangle.h>
 #include <Jolt/Math/Float3.h>
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayer.h>
@@ -32,11 +36,15 @@ namespace {
 
 using namespace JPH;
 
-// Two collision groups for now: the (static) world, and everything that moves.
-// Props, debris and ragdolls will all live on the moving layer.
+// Three collision groups: the (static) ridable ground, the scenery the bike is
+// meant to bounce off (trees and rocks), and everything that moves. Props,
+// debris and ragdolls will all live on the moving layer. The split between the
+// two static layers is what lets the bike's feeler query ask for trees without
+// also answering with the ground it is already riding.
 constexpr ObjectLayer kNonMoving = 0;
 constexpr ObjectLayer kMoving = 1;
-constexpr ObjectLayer kNumObjectLayers = 2;
+constexpr ObjectLayer kObstacle = 2;
+constexpr ObjectLayer kNumObjectLayers = 3;
 constexpr uint kNumBroadPhaseLayers = 2;
 
 // Jolt's factory and type registry are process-wide, so reference count them in
@@ -68,10 +76,19 @@ struct FilterTables {
 
   FilterTables() {
     broadPhase.MapObjectToBroadPhaseLayer(kNonMoving, BroadPhaseLayer(0));
+    broadPhase.MapObjectToBroadPhaseLayer(kObstacle, BroadPhaseLayer(0));
     broadPhase.MapObjectToBroadPhaseLayer(kMoving, BroadPhaseLayer(1));
     pairs.EnableCollision(kMoving, kMoving);
     pairs.EnableCollision(kMoving, kNonMoving);
+    pairs.EnableCollision(kMoving, kObstacle);
   }
+};
+
+/** Lets a query see the scenery and nothing else, so the bike's feeler never
+ *  answers with the ground it is already riding. */
+class ObstacleLayerFilter final : public ObjectLayerFilter {
+ public:
+  bool ShouldCollide(ObjectLayer inLayer) const override { return inLayer == kObstacle; }
 };
 
 }  // namespace
@@ -92,6 +109,7 @@ struct World::Impl {
   PhysicsSystem system;
   BodyInterface* bodyInterface = nullptr;
   BodyID lastBody;
+  std::vector<BodyID> obstacles;  // every scenery mesh installed so far
   float accumulator = 0.0f;
 
   Impl() {
@@ -142,7 +160,7 @@ float World::boxY() const {
 }
 
 int World::addStaticMesh(const std::vector<float>& positions,
-                         const std::vector<uint32_t>& indices) {
+                         const std::vector<uint32_t>& indices, bool obstacle) {
   if (positions.size() < 9 || indices.size() < 3) return -1;
 
   // Jolt stores collider geometry in Float3/IndexedTriangle, which are plain
@@ -163,14 +181,66 @@ int World::addStaticMesh(const std::vector<float>& positions,
   if (result.HasError()) return -1;
 
   // The mesh is already in world space, so the body sits at the origin with no
-  // rotation and never moves: a static collider on the non-moving layer.
+  // rotation and never moves: a static collider. Ridable ground goes on the
+  // non-moving layer, scenery on the obstacle layer the bike's feeler reads.
+  const ObjectLayer layer = obstacle ? kObstacle : kNonMoving;
   BodyCreationSettings settings(result.Get(), RVec3::sZero(), Quat::sIdentity(),
-                                EMotionType::Static, kNonMoving);
+                                EMotionType::Static, layer);
   settings.mFriction = 1.0f;
   settings.mRestitution = 0.0f;
-  impl_->lastBody =
-      impl_->bodyInterface->CreateAndAddBody(settings, EActivation::DontActivate);
-  return static_cast<int>(impl_->lastBody.GetIndex());
+  const BodyID body = impl_->bodyInterface->CreateAndAddBody(settings, EActivation::DontActivate);
+  if (obstacle) impl_->obstacles.push_back(body);
+  impl_->lastBody = body;
+  return static_cast<int>(body.GetIndex());
+}
+
+void World::clearObstacles() {
+  for (const BodyID& id : impl_->obstacles) {
+    impl_->bodyInterface->RemoveBody(id);
+    impl_->bodyInterface->DestroyBody(id);
+  }
+  impl_->obstacles.clear();
+}
+
+SphereCast World::castSphere(const glm::vec3& centre, float radius,
+                             const glm::vec3& motion) const {
+  SphereCast out;
+
+  // A zero-length sweep is a plain overlap test, which is what we want when the
+  // bike has barely moved this step; Jolt handles it as a fraction-0 hit.
+  SphereShape sphere(radius);
+  const RVec3 start(centre.x, centre.y, centre.z);
+  const Vec3 sweep(motion.x, motion.y, motion.z);
+  const RShapeCast cast = RShapeCast::sFromWorldTransform(
+      &sphere, Vec3::sReplicate(1.0f), RMat44::sTranslation(start), sweep);
+
+  ShapeCastSettings settings;
+  settings.mBackFaceModeTriangles = EBackFaceMode::CollideWithBackFaces;
+  settings.mReturnDeepestPoint = true;  // so an existing overlap still reports
+
+  // Results come back relative to the base offset; using the cast's own start
+  // keeps them small and precise, and they are lifted back to world below.
+  ClosestHitCollisionCollector<CastShapeCollector> collector;
+  impl_->system.GetNarrowPhaseQuery().CastShape(cast, settings, start, collector,
+                                                BroadPhaseLayerFilter{},
+                                                ObstacleLayerFilter{});
+  if (!collector.HadHit()) return out;
+
+  const ShapeCastResult& hit = collector.mHit;
+  out.hit = true;
+  out.fraction = hit.mFraction;
+
+  // The direction off the obstacle is simply from the surface point back toward
+  // the sphere centre at the moment of the hit - far more robust than reading a
+  // sign off the penetration axis.
+  out.point = glm::vec3(hit.mContactPointOn2.GetX(), hit.mContactPointOn2.GetY(),
+                        hit.mContactPointOn2.GetZ()) +
+              centre;
+  const glm::vec3 centreAtHit = centre + hit.mFraction * motion;
+  const glm::vec3 away = centreAtHit - out.point;
+  const float awayLen = glm::length(away);
+  out.pushOut = awayLen > 1e-5f ? away / awayLen : glm::normalize(-motion);
+  return out;
 }
 
 }  // namespace trails::physics

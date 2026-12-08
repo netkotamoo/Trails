@@ -6,6 +6,10 @@
 
 namespace trails {
 
+namespace physics {
+class World;
+}
+
 /**
  * Everything the player can ask the bike to do.
  *
@@ -107,6 +111,14 @@ class Bike {
    */
   void setRespawnPoint(const glm::vec3& position, float yaw);
 
+  /**
+   * Gives the bike a collision world to feel its way around. Without one it
+   * rides the bare heightfield: the ground is always handled here, but trees
+   * and rocks only exist in the world, and only the world can stop the bike
+   * driving straight through them.
+   */
+  void setWorld(physics::World* world) { world_ = world; }
+
   /** Advance one fixed timestep. Always call with sim::kFixedDt. */
   void step(const BikeInput& input, float dt);
 
@@ -183,6 +195,10 @@ class Bike {
   void placeAt(const glm::vec3& position, float yaw);
   void updateSuspension(float dt);
   void updateOrientation(const BikeInput& input, float dt);
+  /** Trims an intended step so the chassis does not sweep into a tree or rock
+   *  it meets, and kills the velocity into that obstacle so the bike slides
+   *  along it instead of bouncing off. Returns the motion that is allowed. */
+  glm::vec3 clampMotion(glm::vec3 motion);
   /** Runs the landing rule against the state at the moment of touchdown. */
   bool judgeTouchdown(const glm::vec3& surfaceNormal, bool hadContact, float impactSpeed);
   void beginTumble();
@@ -263,6 +279,10 @@ class Bike {
 
   glm::vec3 groundNormal_{0.0f, 1.0f, 0.0f};
   WheelState wheels_[2];
+
+  // The trees and rocks. Null until the game hands the bike a world, and the
+  // bike rides the bare heightfield without one.
+  physics::World* world_ = nullptr;
 
   // Last frame's ray distance per wheel, so the damper can be run off the real
   // suspension travel rate instead of the chassis' world velocity. `valid` is

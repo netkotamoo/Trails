@@ -1210,6 +1210,39 @@ int runSelfTest() {
            "rests at " + number(restY) + " m, surface at " + number(surfaceY) + " m");
   }
 
+  // --- Stage 2: trees and rocks are solid ----------------------------------
+  {
+    // The hill carries no scenery, so a wall stands in for a tree here: a
+    // two-triangle quad five metres down the fall line the bike is aimed at.
+    const glm::vec3 start = terrain::spawnPoint();
+    const float wallZ = start.z + 5.0f;
+    const float base = terrain::height(start.x, wallZ) - 1.0f;
+
+    std::vector<float> positions = {
+        start.x - 10.0f, base,          wallZ, start.x + 10.0f, base,          wallZ,
+        start.x + 10.0f, base + 3.0f,   wallZ, start.x - 10.0f, base + 3.0f,   wallZ,
+    };
+    const std::vector<uint32_t> indices = {0, 1, 2, 0, 2, 3};
+
+    physics::World world;
+    const int wallBody = world.addStaticMesh(positions, indices, /*obstacle=*/true);
+    report("the scenery becomes an obstacle collider", wallBody >= 0,
+           "a wall of " + std::to_string(indices.size() / 3) + " triangles");
+
+    // Drive straight at it with the throttle pinned. A bike that reaches the
+    // wall and stops is a bike with collision; one beyond it drove through.
+    Bike rider;
+    rider.reset(start, 0.0f);
+    rider.setWorld(&world);
+    BikeInput go;
+    go.throttle = 1.0f;
+    for (int i = 0; i < 720; ++i) rider.step(go, sim::kFixedDt);  // 6 s
+    const float stoppedZ = rider.position().z;
+    report("the bike is stopped by a tree or rock, not driven through it",
+           stoppedZ > start.z + 1.0f && stoppedZ < wallZ,
+           "stopped at z " + number(stoppedZ) + " m, wall at " + number(wallZ) + " m");
+  }
+
   std::printf("%s (%d failure%s)\n", failures == 0 ? "PASSED" : "FAILED", failures,
               failures == 1 ? "" : "s");
   return failures == 0 ? 0 : 1;
@@ -1274,10 +1307,17 @@ int runGame(const AppConfig& config) {
   // buffers, so swapping worlds is just "build the other meshes into the same
   // place". The rendered ground and the bike's wheel raycasts both read
   // terrain::height(), and setMap() moves them together, so they can never
-  // disagree. The scenery is drawn but never ridden on.
+  // disagree. The scenery is not ridable, but it is solid: the same triangles
+  // are fed to the physics world so the bike bumps into the trees and rocks.
   Mesh terrainMesh;
   Mesh sceneryMesh;
   Mesh checkpointMesh;
+
+  // The trees and rocks. The wheel rays only ever see terrain::height(), which
+  // knows nothing of scenery; only this world does. It is handed to the bike so
+  // its chassis can feel its way past them, and rebuilt with every map.
+  physics::World world;
+
   const auto loadTerrain = [&](terrain::MapId id) {
     terrain::setMap(id);
     MeshData data;
@@ -1288,8 +1328,19 @@ int runGame(const AppConfig& config) {
     terrain::buildDecoration(data);
     const size_t sceneryTriangles = data.indices.size() / 3;
     sceneryMesh.upload(data);
-    // R1: the cairns and the finish are derived from this map's own geometry, so
-    // they are built here, right after the map that carries them.
+    // The exact triangles just drawn become the collider, so the trees and
+    // rocks the rider can see are the ones they can hit, placed to the metre.
+    {
+      std::vector<float> positions;
+      positions.reserve(data.vertices.size() * 3);
+      for (const Vertex& v : data.vertices) {
+        positions.push_back(v.position.x);
+        positions.push_back(v.position.y);
+        positions.push_back(v.position.z);
+      }
+      world.clearObstacles();
+      world.addStaticMesh(positions, data.indices, /*obstacle=*/true);
+    }
     data.clear();
     terrain::buildCheckpointMesh(terrain::trackRoute(), data);
     const size_t cairnTriangles = data.indices.size() / 3;
@@ -1317,6 +1368,7 @@ int runGame(const AppConfig& config) {
 
   Bike bike;
   bike.reset(terrain::spawnPoint(), 0.0f);
+  bike.setWorld(&world);
 
   ChaseCamera chase;
   chase.reset(bike);

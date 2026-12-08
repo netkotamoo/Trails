@@ -8,6 +8,7 @@
 #include "core/config.hpp"
 #include "core/math_utils.hpp"
 #include "core/tuning.hpp"
+#include "physics/physics_world.hpp"
 #include "world/terrain.hpp"
 
 namespace trails {
@@ -215,6 +216,34 @@ void Bike::updateSuspension(float dt) {
 
   // Both springs push straight up the chassis axis.
   velocity_ += chassisUp * (totalLoad / bike::kMass) * sim::kFixedDt;
+}
+
+glm::vec3 Bike::clampMotion(glm::vec3 motion) {
+  if (world_ == nullptr) return motion;
+
+  // Sweep a sphere the size of the chassis along this step's motion. Only the
+  // scenery answers - the ridable ground is handled by the heightfield, and
+  // asking the world about it here would fight the suspension.
+  const physics::SphereCast hit =
+      world_->castSphere(position_, bike::kChassisRadius, motion);
+  if (!hit.hit) return motion;
+
+  const float dist = glm::length(motion);
+  // Refuse the part of the step that would carry the chassis into the obstacle,
+  // keeping a skin so the sphere never ends up exactly touching. The bike moves
+  // in 1/120 s steps, so this is a small correction, exactly like the ground's
+  // own safety net at the end of the step.
+  const float allowed = std::max(dist * hit.fraction - bike::kChassisSkin, 0.0f);
+  glm::vec3 clamped = dist > 1e-5f ? (motion / dist) * allowed : glm::vec3(0.0f);
+  // Already overlapping (a spawn inside the scenery, or a very fast approach):
+  // ease straight back out along the surface, or the bike would stay wedged.
+  if (hit.fraction <= 0.0f) clamped += hit.pushOut * bike::kChassisSkin;
+
+  // Kill the velocity into the surface and keep the rest, so a glancing blow
+  // scrubs speed along the trunk instead of stopping the bike dead.
+  const float into = glm::dot(velocity_, hit.pushOut);
+  if (into < 0.0f) velocity_ -= hit.pushOut * into;
+  return clamped;
 }
 
 void Bike::updateOrientation(const BikeInput& input, float dt) {
@@ -716,7 +745,9 @@ void Bike::step(const BikeInput& input, float dt) {
     }
   }
 
-  position_ += velocity_ * dt;
+  // Trees and rocks are the only thing here the heightfield cannot see, so the
+  // step is trimmed against them on the way through.
+  position_ += clampMotion(velocity_ * dt);
 
   // --- 5. Steering ---------------------------------------------------------
   {

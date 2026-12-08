@@ -231,6 +231,17 @@ inline constexpr float kLandingMinAirTime = 0.12f;
  */
 inline constexpr float kBodyContactClearance = 1.01f;  // m
 
+// --- Trees and rocks --------------------------------------------------------
+/**
+ * The chassis is swept through the world as a sphere this big, centred on the
+ * centre of mass. It is deliberately a touch smaller than the frame so the bike
+ * threads gaps it looks like it should and clips trees it looks like it should
+ * - a collider you can see the edges of reads as unfair.
+ */
+inline constexpr float kChassisRadius = 0.52f;  // m
+/** Stop this far short of a hit, so the sphere never ends up exactly touching. */
+inline constexpr float kChassisSkin = 0.04f;  // m
+
 // --- Crash loop -------------------------------------------------------------
 inline constexpr float kTumbleDuration = 2.0f;  // s of scripted tumbling motion
 inline constexpr float kFadeDuration   = 1.0f;  // s of fading out after that
