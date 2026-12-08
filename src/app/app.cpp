@@ -244,11 +244,20 @@ int runSelfTest() {
     input.throttle = 1.0f;
 
     float worstClearance = 1e9f;
+    float worstHover = 0.0f;
+    float hoverAtZ = 0.0f;
+    int airborneFrames = 0;
     float peakSpeed = 0.0f;
     for (int i = 0; i < 960; ++i) {  // 8 s
       bike.step(input, sim::kFixedDt);
       const float groundY = terrain::height(bike.position().x, bike.position().z);
-      worstClearance = std::min(worstClearance, bike.position().y - groundY);
+      const float clearance = bike.position().y - groundY;
+      worstClearance = std::min(worstClearance, clearance);
+      if (clearance - restHeight > worstHover) {
+        worstHover = clearance - restHeight;
+        hoverAtZ = bike.position().z;
+      }
+      if (bike.airborne()) ++airborneFrames;
       peakSpeed = std::max(peakSpeed, bike.speed());
     }
 
@@ -258,6 +267,10 @@ int runSelfTest() {
            "speed " + number(bike.speed()) + " m/s, travelled " + number(downhill) + " m");
     report("the bike never sinks through the terrain while riding",
            worstClearance > 0.4f, "worst clearance " + number(worstClearance) + " m");
+    report("the bike stays planted over the rolling hill, airborne only when it must be",
+           worstHover < 0.30f,
+           "worst hover " + number(worstHover) + " m over rest at z " + number(hoverAtZ) +
+               ", airborne " + integer(airborneFrames) + "/960 frames");
     report("speed respects the arcade cap",
            peakSpeed <= bike::kMaxSpeed + 0.5f, "peak " + number(peakSpeed) + " m/s");
   }
