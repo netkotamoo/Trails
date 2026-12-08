@@ -121,9 +121,13 @@ struct BakedMap {
   float spawnYaw = 0.0f;
   float minHeight = 0.0f;
   float maxHeight = 0.0f;
+  // TSL1 quantises scenery with a fixed scale; TSL2 carries the scale it was
+  // built with, because the alpine park is far too wide for the fixed one.
+  float decorationScale = mapfmt::kDecorationScale;
   std::vector<float> heights;                     // gridX * gridZ, metres
   std::vector<unsigned char> colors;              // gridX * gridZ * 3, sRGB
   std::vector<mapfmt::DecorationVertex> scenery;  // three vertices per triangle
+  std::vector<mapfmt::RouteStop> route;           // TSL2 only: cairns then finish
 };
 
 // The baked file is little-endian, which is what every platform this ships on
@@ -151,6 +155,12 @@ int hexDigit(char c) { return (c <= '9') ? (c - '0') : ((c | 0x20) - 'a' + 10); 
  * Turns one embedded file into a map. Anything unexpected - a wrong magic, a
  * truncated file - comes back with `loaded` false, which the self-test reports
  * on rather than letting the game quietly draw an empty world.
+ *
+ * Two tags are live. TSL1 is the original layout: a fixed vertical field and a
+ * fixed decoration scale, with the route walked out of the ground at load.
+ * TSL2 adds a per-map vertical origin and step - so a park with 344 m of relief
+ * is not clipped to TSL1's +/-128 m - the decoration scale the scenery was
+ * quantised with, and the route the map author plotted.
  */
 BakedMap decodeBaked(const mapblob::Blob& blob) {
   BakedMap out;
@@ -165,9 +175,15 @@ BakedMap decodeBaked(const mapblob::Blob& blob) {
     }
   }
   if (written < sizeof(mapfmt::Header)) return out;
-  if (std::memcmp(bytes.data(), mapfmt::kMagic, sizeof(mapfmt::kMagic)) != 0) return out;
 
-  const unsigned char* p = bytes.data() + sizeof(mapfmt::kMagic);
+  const bool secondFormat =
+      std::memcmp(bytes.data(), mapfmt::kMagic2, sizeof(mapfmt::kMagic2)) == 0;
+  if (!secondFormat && std::memcmp(bytes.data(), mapfmt::kMagic, sizeof(mapfmt::kMagic)) != 0) {
+    return out;
+  }
+  if (bytes.size() < (secondFormat ? sizeof(mapfmt::Header2) : sizeof(mapfmt::Header))) return out;
+
+  const unsigned char* p = bytes.data() + 4;
   out.gridX = static_cast<int>(readU32(p)); p += 4;
   out.gridZ = static_cast<int>(readU32(p)); p += 4;
   out.originX = readF32(p); p += 4;
@@ -179,12 +195,27 @@ BakedMap decodeBaked(const mapblob::Blob& blob) {
   out.spawnYaw = readF32(p); p += 4;
   const uint32_t sceneryVertices = readU32(p); p += 4;
 
+  // TSL2's extra fields: the vertical field the heights were stored against, the
+  // scale the scenery was quantised with, and how many route stops follow.
+  float heightOrigin = 0.0f;
+  float heightStep = 1.0f / mapfmt::kHeightScale;
+  uint32_t routeStops = 0;
+  if (secondFormat) {
+    heightOrigin = readF32(p); p += 4;
+    heightStep = readF32(p); p += 4;
+    out.decorationScale = readF32(p); p += 4;
+    routeStops = readU32(p); p += 4;
+  }
+
   if (out.gridX < 2 || out.gridZ < 2 || out.stepX <= 0.0f || out.stepZ <= 0.0f) {
     return out;
   }
+  if (heightStep <= 0.0f || out.decorationScale <= 0.0f) return out;
 
   const size_t cells = static_cast<size_t>(out.gridX) * static_cast<size_t>(out.gridZ);
-  const size_t needed = sizeof(mapfmt::Header) + cells * 2 + cells * 3 +
+  const size_t needed = (secondFormat ? sizeof(mapfmt::Header2) : sizeof(mapfmt::Header)) +
+                        cells * 2 + cells * 3 +
+                        static_cast<size_t>(routeStops) * sizeof(mapfmt::RouteStop) +
                         static_cast<size_t>(sceneryVertices) * sizeof(mapfmt::DecorationVertex);
   if (bytes.size() < needed) return out;
 
@@ -193,7 +224,7 @@ BakedMap decodeBaked(const mapblob::Blob& blob) {
   out.minHeight = 1e30f;
   out.maxHeight = -1e30f;
   for (size_t i = 0; i < cells; ++i) {
-    const float h = static_cast<float>(readI16(p + i * 2)) / mapfmt::kHeightScale;
+    const float h = heightOrigin + static_cast<float>(readI16(p + i * 2)) * heightStep;
     out.heights[i] = h;
     if (h < out.minHeight) out.minHeight = h;
     if (h > out.maxHeight) out.maxHeight = h;
@@ -202,6 +233,13 @@ BakedMap decodeBaked(const mapblob::Blob& blob) {
 
   std::memcpy(out.colors.data(), p, cells * 3);
   p += cells * 3;
+
+  out.route.resize(routeStops);
+  if (routeStops > 0) {
+    std::memcpy(out.route.data(), p,
+                static_cast<size_t>(routeStops) * sizeof(mapfmt::RouteStop));
+    p += static_cast<size_t>(routeStops) * sizeof(mapfmt::RouteStop);
+  }
 
   out.scenery.resize(sceneryVertices);
   if (sceneryVertices > 0) {
@@ -213,18 +251,26 @@ BakedMap decodeBaked(const mapblob::Blob& blob) {
   return out;
 }
 
-/** The two parks, decoded on first use and then kept for the rest of the run. */
+/** The parks, decoded on first use and then kept for the rest of the run. */
 BakedMap& baked(MapId id) {
   static BakedMap slopestyle;
   static BakedMap downhill;
-  BakedMap& map = (id == MapId::kDownhill) ? downhill : slopestyle;
-  if (!map.attempted) {
-    mapblob::Blob blob = (id == MapId::kDownhill) ? mapblob::downhill() : mapblob::slopestyle();
+  static BakedMap alpine;
+  BakedMap* map = &slopestyle;
+  if (id == MapId::kDownhill) {
+    map = &downhill;
+  } else if (id == MapId::kAlpine) {
+    map = &alpine;
+  }
+  if (!map->attempted) {
+    const mapblob::Blob blob = id == MapId::kDownhill ? mapblob::downhill()
+                              : id == MapId::kAlpine ? mapblob::alpine()
+                                                     : mapblob::slopestyle();
     BakedMap decoded = decodeBaked(blob);
     decoded.attempted = true;
-    map = std::move(decoded);
+    *map = std::move(decoded);
   }
-  return map;
+  return *map;
 }
 
 /**
@@ -328,7 +374,7 @@ void buildBakedDecoration(const BakedMap& map, MeshData& out) {
   out.clear();
   if (!map.loaded) return;
 
-  const float scale = 1.0f / mapfmt::kDecorationScale;
+  const float scale = 1.0f / map.decorationScale;
   const size_t count = map.scenery.size();
   out.vertices.resize(count);
   out.indices.reserve(count);
@@ -450,6 +496,35 @@ TrackRoute deriveTrack() {
   return route;
 }
 
+/**
+ * The route the map author plotted for the alpine park. It travels inside the
+ * .map (TSL2), so the cairns land on the line the trail was cut around instead
+ * of on a line re-walked out of the ground. Positions are snapped to the
+ * surface so a rider put back on one is exactly on the ground.
+ *
+ * Returns an invalid route when there is nothing authored - the hillside, the
+ * two TSL1 parks - which is the caller's cue to derive the line instead.
+ */
+TrackRoute authoredTrack() {
+  TrackRoute route;
+  if (g_map == MapId::kHill) return route;  // generated, never authored
+
+  const BakedMap& map = baked(g_map);
+  const size_t count = map.route.size();
+  if (count < 2) return route;  // too few stops to carry a line
+
+  route.checkpoints.reserve(count - 1);
+  for (size_t i = 0; i + 1 < count; ++i) {
+    const mapfmt::RouteStop& stop = map.route[i];
+    route.checkpoints.push_back(
+        TrackStop{glm::vec3(stop.x, height(stop.x, stop.z), stop.z), stop.yaw});
+  }
+  const mapfmt::RouteStop& last = map.route[count - 1];
+  route.finish = TrackStop{glm::vec3(last.x, height(last.x, last.z), last.z), last.yaw};
+  route.valid = !route.checkpoints.empty();
+  return route;
+}
+
 }  // namespace
 
 void setMap(MapId id) { g_map = id; }
@@ -462,6 +537,8 @@ const char* mapName(MapId id) {
       return "PLAYGROUND";
     case MapId::kDownhill:
       return "TIME TRIAL";
+    case MapId::kAlpine:
+      return "ALPINE PARK";
     case MapId::kHill:
       break;
   }
@@ -652,12 +729,13 @@ void buildDecoration(MeshData& out) {
 const TrackRoute& trackRoute() {
   static const TrackRoute freeRide{};
   if (g_map == MapId::kSlopestyle) return freeRide;
-  static TrackRoute cache[3];
-  static bool built[3] = {false, false, false};
+  static TrackRoute cache[4];
+  static bool built[4] = {false, false, false, false};
   const size_t index = static_cast<size_t>(static_cast<int>(g_map));
   if (!built[index]) {
     built[index] = true;  // even a flat map is only asked about once
-    cache[index] = deriveTrack();
+    const TrackRoute authored = authoredTrack();
+    cache[index] = authored.valid ? authored : deriveTrack();
   }
   return cache[index];
 }
@@ -699,6 +777,37 @@ void buildCheckpointMesh(const TrackRoute& route, MeshData& out) {
     builder.addBox(glm::vec3(base.x, y + 0.42f, base.z),
                    glm::vec3(0.06f, 0.42f, 0.02f), ribbon);
   };
+
+  // The start gate: two posts and a banner straddling the line at the spawn, so
+  // the run has a visible start as well as a clock that arms at it.
+  {
+    const glm::vec3 spawn = spawnPoint();
+    const float yaw = spawnYaw();
+    const glm::vec3 forward(std::sin(yaw), 0.0f, std::cos(yaw));
+    glm::vec3 side = glm::cross(forward, glm::vec3(0.0f, 1.0f, 0.0f));
+    if (glm::dot(side, side) < 1e-6f) side = glm::vec3(1.0f, 0.0f, 0.0f);
+    side = glm::normalize(side);
+
+    const float half = track::kStartGateHalfWidth;
+    const float postHeight = track::kStartGateHeight;
+    const glm::vec3 postColor = math::hexToLinear(0x3a3f45);
+    const glm::quat gateRot = glm::angleAxis(yaw, glm::vec3(0.0f, 1.0f, 0.0f));
+    const glm::vec3 left = spawn - side * half;
+    const glm::vec3 right = spawn + side * half;
+    const float leftY = height(left.x, left.z);
+    const float rightY = height(right.x, right.z);
+
+    builder.addBox(glm::vec3(left.x, leftY + postHeight * 0.5f, left.z),
+                   glm::vec3(0.13f, postHeight * 0.5f, 0.13f), postColor);
+    builder.addBox(glm::vec3(right.x, rightY + postHeight * 0.5f, right.z),
+                   glm::vec3(0.13f, postHeight * 0.5f, 0.13f), postColor);
+
+    // A cloth banner hung between the posts, in the line's colour. Its long
+    // axis is local X, which gateRot turns to face across the trail.
+    const glm::vec3 mid = (left + right) * 0.5f;
+    builder.addBox(glm::vec3(mid.x, (leftY + rightY) * 0.5f + postHeight - 0.30f, mid.z),
+                   glm::vec3(half, 0.22f, 0.06f), gateRot, ribbon);
+  }
 
   for (const TrackStop& stop : route.checkpoints) cairn(stop);
   cairn(route.finish);

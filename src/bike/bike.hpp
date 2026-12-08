@@ -160,6 +160,16 @@ class Bike {
   /** 1 while the bike is still visible, falling to 0 over the fade. */
   float crashAlpha() const;
 
+  /**
+   * True while a crash is being played out as a Jolt ragdoll - the wreck and
+   * the thrown rider as two dynamic bodies - rather than the scripted tumble
+   * the headless self-test still uses. When it is true, position()/orientation()
+   * are the wreck body's pose and the rider has its own (riderPosition()).
+   */
+  bool ragdollActive() const { return ragdoll_; }
+  const glm::vec3& riderPosition() const { return riderPosition_; }
+  const glm::quat& riderOrientation() const { return riderOrientation_; }
+
   float topSpeed() const { return topSpeed_; }
 
   // --- Milestone 4: tricks and scoring -------------------------------------
@@ -252,6 +262,15 @@ class Bike {
   glm::vec3 tumbleVelocity_{0.0f};
   glm::vec3 tumbleAxis_{1.0f, 0.0f, 0.0f};
   float tumbleSpin_ = 0.0f;
+
+  // --- Ragdoll --------------------------------------------------------------
+  // When the game hands the bike a world, a crash spawns two Jolt bodies - the
+  // wreck and the thrown rider - and the scripted tumble above steps aside.
+  bool ragdoll_ = false;    // a crash is running on Jolt bodies right now
+  int wreckHandle_ = -1;    // the bike's box in the world
+  int bodyHandle_ = -1;     // the rider's box in the world
+  glm::vec3 riderPosition_{0.0f};
+  glm::quat riderOrientation_{1.0f, 0.0f, 0.0f, 0.0f};
 
   float suspensionPitchTorque_ = 0.0f;
 

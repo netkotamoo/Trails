@@ -63,6 +63,10 @@ void Bike::reset(const glm::vec3& position, float yaw) {
   respawnPosition_ = position;
   respawnYaw_ = yaw;
   placeAt(position, yaw);
+  // Start a touch above the dirt so the run opens with a short drop onto the
+  // suspension rather than the bike already sitting at rest. A crash respawn
+  // (placeAt at the cairn) deliberately skips this and comes back resting.
+  position_.y += bike::kSpawnLift;
 }
 
 void Bike::setRespawnPoint(const glm::vec3& position, float yaw) {
@@ -119,6 +123,15 @@ void Bike::placeAt(const glm::vec3& position, float yaw) {
   tumbleVelocity_ = glm::vec3(0.0f);
   tumbleAxis_ = glm::vec3(1.0f, 0.0f, 0.0f);
   tumbleSpin_ = 0.0f;
+
+  // Any ragdoll bodies from the crash we are leaving belong to the world that
+  // is being cleared here; drop them so the next crash starts clean.
+  if (world_ != nullptr) world_->clearDynamics();
+  ragdoll_ = false;
+  wreckHandle_ = -1;
+  bodyHandle_ = -1;
+  riderPosition_ = position_;
+  riderOrientation_ = orientation_;
 }
 
 float Bike::crashProgress() const {
@@ -404,6 +417,34 @@ void Bike::beginTumble() {
   }
   tumbleSpin_ = bike::kTumbleSpin;
 
+  // Hand the fall to Jolt when there is a world under the bike: the wreck and
+  // the rider become two dynamic boxes thrown with the momentum the crash
+  // arrived with, and where they end up is then the physics' business. The
+  // scripted tumble below stays as the fallback for a bike with no world (the
+  // headless self-test drives one), so nothing here is on a critical path.
+  if (world_ != nullptr) {
+    const glm::vec3 seat =
+        position_ +
+        orientation_ * glm::vec3(0.0f, bike::kBodySeatUp, -bike::kBodySeatBack);
+    const glm::vec3 spin = tumbleAxis_ * bike::kWreckSpin;
+
+    wreckHandle_ = world_->addDynamicBox(
+        position_, orientation_,
+        glm::vec3(bike::kWreckHalfX, bike::kWreckHalfY, bike::kWreckHalfZ),
+        tumbleVelocity_, spin);
+
+    glm::vec3 bodyVelocity = tumbleVelocity_;
+    bodyVelocity.y += bike::kRagdollUpKick;
+    bodyHandle_ = world_->addDynamicBox(
+        seat, orientation_,
+        glm::vec3(bike::kBodyHalfX, bike::kBodyHalfY, bike::kBodyHalfZ),
+        bodyVelocity, tumbleAxis_ * bike::kBodySpin);
+
+    ragdoll_ = wreckHandle_ >= 0 && bodyHandle_ >= 0;
+    riderPosition_ = seat;
+    riderOrientation_ = orientation_;
+  }
+
   velocity_ = glm::vec3(0.0f);
   angularVelocity_ = glm::vec3(0.0f);
   roll_ = 0.0f;
@@ -416,6 +457,26 @@ void Bike::beginTumble() {
 
 void Bike::stepTumble(float dt) {
   crashTimer_ += dt;
+
+  if (ragdoll_) {
+    // The world owns the fall now. Read the two bodies back so the camera and
+    // the models follow the physics instead of a script.
+    glm::vec3 wreckPosition;
+    glm::quat wreckRotation;
+    if (world_->bodyTransform(wreckHandle_, wreckPosition, wreckRotation)) {
+      position_ = wreckPosition;
+      orientation_ = wreckRotation;
+    }
+    world_->bodyTransform(bodyHandle_, riderPosition_, riderOrientation_);
+
+    for (WheelState& w : wheels_) {
+      w.spinRate = damp(w.spinRate, 6.0f, 1.5f, dt);
+      w.spinAngle += w.spinRate * dt;
+    }
+
+    if (crashTimer_ >= bike::kRespawnDelay) placeAt(respawnPosition_, respawnYaw_);
+    return;
+  }
 
   // Scripted, not a ragdoll: fly, spin, grind along the dirt, then fade out and
   // let the respawn take over.

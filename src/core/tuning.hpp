@@ -20,10 +20,12 @@ enum class Level : int { kAssisted = 0, kMedium = 1, kHarsh = 2 };
 /**
  * The thresholds the landing rule is judged against.
  *
- * `kHarsh` is the shipped tuning - byte for byte the constants that used to sit
- * in config.hpp - so a rider who wants the arcade challenge keeps exactly what
- * they already had. The other two only ever loosen a threshold, which is what
- * makes them read as "help" rather than as a different game.
+ * The grades form an ordered ladder: EASY is the most forgiving, HARSH the
+ * strictest, and every step down the list only ever loosens a threshold, which
+ * is what makes the softer grades read as "help" rather than as a different
+ * game. The ladder was shifted one notch softer when the grades were renamed:
+ * the grade that used to ship as MEDIUM is now the top grade HARSH, the old
+ * ASSISTED is now MEDIUM, and a new, gentler EASY sits below both.
  */
 struct Values {
   float crashUpAngle;
@@ -36,13 +38,13 @@ struct Values {
 
 inline Values valuesFor(Level level) {
   switch (level) {
-    case Level::kAssisted:
+    case Level::kAssisted:  // EASY - the gentlest grade
+      return {1.45f, 1.80f, 7.0f, 18.0f, 15.0f, 9.0f};
+    case Level::kMedium:  // MEDIUM - the grade that used to be ASSISTED
       return {1.20f, 1.50f, 5.5f, 15.0f, 12.0f, 7.5f};
-    case Level::kMedium:
-      return {0.95f, 1.20f, 3.8f, 11.5f, 9.0f, 5.0f};
-    case Level::kHarsh:
+    case Level::kHarsh:  // HARSH - the grade that used to be MEDIUM
     default:
-      return {0.785f, 1.05f, 3.0f, 9.5f, 7.5f, 4.0f};
+      return {0.95f, 1.20f, 3.8f, 11.5f, 9.0f, 5.0f};
   }
 }
 
@@ -58,7 +60,7 @@ inline void setLevel(Level level) { selection() = level; }
 inline const char* label(Level level) {
   switch (level) {
     case Level::kAssisted:
-      return "ASSISTED";
+      return "EASY";
     case Level::kMedium:
       return "MEDIUM";
     case Level::kHarsh:

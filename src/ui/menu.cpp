@@ -21,8 +21,9 @@ using math::clamp01;
 // whose character set is " A-Z 0-9 + - . : / ( ) " - there is no comma, no
 // percent sign and no exclamation mark, so the wording avoids them.
 // ---------------------------------------------------------------------------
-constexpr const char* kMainItems[] = {"PLAYGROUND", "TIME TRIAL", "SETTINGS", "QUIT"};
-constexpr int kMainCount = 4;
+constexpr const char* kMainItems[] = {"PLAYGROUND", "TIME TRIAL", "ALPINE PARK",
+                                      "SETTINGS", "QUIT"};
+constexpr int kMainCount = 5;
 
 constexpr const char* kPauseItems[] = {"RESUME", "RESTART", "SETTINGS", "MAIN MENU",
                                        "QUIT"};
@@ -107,25 +108,140 @@ void drawBrandMark(Hud& hud, float x, float y, float width, float height) {
                x + width * 0.53f, base - height * 0.21f, kInkPanel);
 }
 
-void drawMountainIcon(Hud& hud, float x, float y, float width, float height,
-                     const glm::vec4& color) {
-  hud.triangle(x, y + height, x + width * 0.38f, y + height * 0.12f,
-               x + width * 0.76f, y + height, color);
-  hud.triangle(x + width * 0.45f, y + height, x + width * 0.70f, y + height * 0.40f,
-               x + width, y + height, kInkGrey);
-  hud.triangle(x + width * 0.26f, y + height * 0.57f,
-               x + width * 0.38f, y + height * 0.31f,
-               x + width * 0.50f, y + height * 0.57f, kInkPanel);
-}
-
 void drawSectionLabel(Hud& hud, float x, float y, float scale, const char* label) {
   hud.rect(x, y + scale * 2.5f, scale * 5.0f, scale, kInkAccent);
   hud.text(x + scale * 8.0f, y, scale, kInkAccent, label, false);
 }
 
-void drawArrow(Hud& hud, float x, float y, float size, const glm::vec4& color) {
-  hud.triangle(x, y, x + size, y + size * 0.5f, x, y + size, color);
+/**
+ * The menu's motif, and the same instrument the HUD carries: a black analog
+ * dial. Ticks sweep from low-left to low-right over the top, a red needle
+ * points to `needle` in [0, 1] across that arc, and a bright hub caps the
+ * spindle. Callers draw whatever they like inside it.
+ */
+void drawDial(Hud& hud, float cx, float cy, float radius, float needle) {
+  constexpr float kPi = 3.14159265358979323846f;
+  const float startAngle = -kPi * (2.0f / 3.0f);  // -120 deg: low left
+  const float endAngle = kPi * (2.0f / 3.0f);     // +120 deg: low right
+  const glm::vec2 centre(cx, cy);
+
+  // A dark disc inside a lighter rim, exactly as on the HUD speedometer.
+  hud.circle(cx, cy, radius, glm::vec4(0.070f, 0.082f, 0.090f, 0.85f));
+  hud.circle(cx, cy, radius * 0.94f, glm::vec4(0.020f, 0.026f, 0.032f, 0.95f));
+
+  constexpr int kTicks = 12;
+  for (int i = 0; i <= kTicks; ++i) {
+    const float t = static_cast<float>(i) / static_cast<float>(kTicks);
+    const float angle = startAngle + t * (endAngle - startAngle);
+    const glm::vec2 dir(std::sin(angle), -std::cos(angle));
+    const glm::vec2 perp(-dir.y, dir.x);
+    const bool major = (i % 3) == 0;
+    const float inner = radius * (major ? 0.66f : 0.74f);
+    const glm::vec2 tip = centre + dir * (radius * 0.88f);
+    const glm::vec2 a = centre + dir * inner + perp * (radius * (major ? 0.028f : 0.014f));
+    const glm::vec2 b = centre + dir * inner - perp * (radius * (major ? 0.028f : 0.014f));
+    const glm::vec4 color = major ? glm::vec4(0.94f, 0.95f, 0.96f, 0.92f)
+                                  : glm::vec4(0.55f, 0.60f, 0.63f, 0.70f);
+    hud.triangle(tip.x, tip.y, a.x, a.y, b.x, b.y, color);
+  }
+
+  const float frac = clamp01(needle);
+  const float needleAngle = startAngle + frac * (endAngle - startAngle);
+  const glm::vec2 ndir(std::sin(needleAngle), -std::cos(needleAngle));
+  const glm::vec2 nperp(-ndir.y, ndir.x);
+  const glm::vec2 tip = centre + ndir * (radius * 0.80f);
+  const glm::vec2 baseA = centre - ndir * (radius * 0.10f) + nperp * (radius * 0.055f);
+  const glm::vec2 baseB = centre - ndir * (radius * 0.10f) - nperp * (radius * 0.055f);
+  hud.triangle(tip.x, tip.y, baseA.x, baseA.y, baseB.x, baseB.y,
+               glm::vec4(0.95f, 0.16f, 0.13f, 1.0f));
+  hud.circle(cx, cy, radius * 0.075f, glm::vec4(0.90f, 0.91f, 0.94f, 1.0f));
+  hud.circle(cx, cy, radius * 0.040f, glm::vec4(0.10f, 0.11f, 0.13f, 1.0f));
 }
+
+/** What a dial menu needs to draw itself: the items, the highlight and the
+ *  captions around the dial. */
+struct DialMenu {
+  const char* const* items;
+  int count;
+  int selected;
+  const char* heading;  // section label over the list
+  const char* tag;      // small accent tag, top right
+  const char* noteA;    // first caption line under the dial (may be empty)
+  const char* noteB;    // second caption line (may be empty)
+};
+
+/**
+ * The redesigned menu: the list on the left as plain rows, a large analog dial
+ * on the right whose needle sweeps with the highlight and whose hub carries the
+ * item's number. Simpler than the old card layout and built from the same
+ * instrument as the HUD speedometer, so the two read as one machine.
+ */
+void drawDialMenu(Hud& hud, float w, float h, float scale, bool gamepad,
+                  const DialMenu& menu) {
+  const float textScale = scale + 1.0f;
+  const float hintScale = std::max(2.0f, scale - 1.0f);
+
+  // Brand line across the top, then a rule with an accent head.
+  drawBrandMark(hud, w * 0.06f, h * 0.065f, w * 0.052f, h * 0.058f);
+  hud.text(w * 0.128f, h * 0.082f, textScale, kInkWhite, "TRAILS", false);
+  hud.text(w - w * 0.06f - Hud::textWidth(hintScale, menu.tag), h * 0.095f, hintScale,
+           kInkAccent, menu.tag, false);
+  hud.rect(w * 0.06f, h * 0.175f, w * 0.88f, 1.5f, kInkMuted);
+  hud.rect(w * 0.06f, h * 0.175f, w * 0.13f, 2.5f, kInkAccent);
+  drawSectionLabel(hud, w * 0.06f, h * 0.215f, hintScale, menu.heading);
+
+  // Left: the list. Plain rows; the highlight is a quiet bar, not a filled panel.
+  const float listX = w * 0.10f;
+  const float listY = h * 0.35f;
+  const float rowH = h * 0.092f;
+  for (int i = 0; i < menu.count; ++i) {
+    const float y = listY + static_cast<float>(i) * rowH;
+    const bool sel = i == menu.selected;
+    if (sel) {
+      hud.rect(listX - w * 0.018f, y - h * 0.012f, w * 0.30f, rowH * 0.82f,
+               glm::vec4(0.10f, 0.15f, 0.16f, 0.82f));
+      hud.rect(listX - w * 0.018f, y - h * 0.012f, w * 0.0032f, rowH * 0.82f, kInkAccent);
+    }
+    hud.text(listX, y, textScale, sel ? kInkWhite : kInkGrey, menu.items[i], false);
+  }
+
+  // Right: the dial. The needle sweeps with the selection, the hub carries the
+  // item's number - a car-dashboard read on the HUD's own instrument.
+  const float radius = std::min(w, h) * 0.155f;
+  const float cx = w * 0.70f;
+  const float cy = h * 0.46f;
+  const float needle = menu.count > 1
+                           ? static_cast<float>(menu.selected) /
+                                 static_cast<float>(menu.count - 1)
+                           : 0.0f;
+  drawDial(hud, cx, cy, radius, needle);
+
+  const std::string number =
+      (menu.selected < 9 ? "0" : "") + integer(menu.selected + 1);
+  const float hubScale = scale * 2.0f;
+  hud.text(cx - Hud::textWidth(hubScale, number) * 0.5f,
+           cy - Hud::glyphHeight(hubScale) * 0.5f, hubScale, kInkWhite, number, false);
+
+  const float colX = cx - radius * 1.15f;
+  const float colW = radius * 2.30f;
+  float captionY = cy + radius * 1.10f;
+  centeredIn(hud, colX, colW, captionY, textScale, kInkAccent, menu.items[menu.selected],
+             false);
+  captionY += Hud::lineAdvance(textScale);
+  if (menu.noteA != nullptr && menu.noteA[0] != '\0') {
+    centeredIn(hud, colX, colW, captionY, hintScale, kInkGrey, menu.noteA, false);
+    captionY += Hud::lineAdvance(hintScale);
+  }
+  if (menu.noteB != nullptr && menu.noteB[0] != '\0') {
+    centeredIn(hud, colX, colW, captionY, hintScale, kInkMuted, menu.noteB, false);
+  }
+
+  centered(hud, w, h * 0.91f, hintScale, kInkGrey,
+           gamepad ? "D-PAD CHOOSE   A SELECT   B BACK"
+                   : "UP DOWN CHOOSE   ENTER SELECT   ESC BACK",
+           false);
+}
+
 
 /** The whole-screen dimmer that sits behind every menu, over the live world. */
 void drawBackdrop(Hud& hud, float width, float height) {
@@ -150,6 +266,9 @@ MenuAction handleMenuInput(UiState& ui, const MenuNav& nav) {
           ui.pendingMap = 1;  // timed downhill
           return MenuAction::kPlay;
         case 2:
+          ui.pendingMap = 2;  // the alpine park descent
+          return MenuAction::kPlay;
+        case 3:
           ui.settingsReturn = Screen::kMainMenu;
           ui.settingsIndex = 0;
           ui.screen = Screen::kSettings;
@@ -243,85 +362,25 @@ void drawMenu(Hud& hud, const UiState& ui, int width, int height) {
   drawBackdrop(hud, w, h);
 
   if (ui.screen == Screen::kMainMenu) {
-    const float logoX = w * 0.075f;
-    const float logoY = h * 0.085f;
-    drawBrandMark(hud, logoX, logoY, w * 0.13f, h * 0.10f);
-    hud.text(w * 0.225f, h * 0.105f, scale + 4.0f, kInkWhite, "TRAILS", true);
-    hud.text(w * 0.229f, h * 0.205f, scale, kInkGrey, "RIDE EXPLORE IMPROVE", false);
-    hud.text(w * 0.78f, h * 0.14f, hintScale, kInkGrey, "DOWNHILL MTB", false);
-    hud.rect(w * 0.075f, h * 0.285f, w * 0.85f, 1.5f, kInkMuted);
-    hud.rect(w * 0.075f, h * 0.285f, w * 0.16f, 2.5f, kInkAccent);
-
-    const float menuX = w * 0.075f;
-    const float menuY = h * 0.345f;
-    const float menuW = w * 0.405f;
-    const float buttonH = h * 0.078f;
-    const float gap = h * 0.016f;
-    drawSectionLabel(hud, menuX, menuY - h * 0.055f, hintScale, "CHOOSE YOUR RIDE");
-
-    for (int i = 0; i < kMainCount; ++i) {
-      const float y = menuY + static_cast<float>(i) * (buttonH + gap);
-      const bool selected = i == ui.mainIndex;
-      const glm::vec4 fill = selected ? kInkAccent : kInkPanel;
-      angularPanel(hud, menuX, y, menuW, buttonH, fill, buttonH * 0.20f);
-      if (!selected) {
-        hud.rect(menuX + buttonH * 0.34f, y + buttonH - 2.0f,
-                 menuW - buttonH * 0.68f, 1.0f, kInkMuted);
-      }
-      const std::string number = (i < 9 ? "0" : "") + integer(i + 1);
-      const glm::vec4 labelColor = selected ? kInkPanel : kInkWhite;
-      hud.text(menuX + w * 0.026f, y + (buttonH - Hud::glyphHeight(textScale)) * 0.5f,
-               hintScale, selected ? kInkPanel : kInkAccent, number, false);
-      hud.text(menuX + w * 0.075f, y + (buttonH - Hud::glyphHeight(textScale)) * 0.5f,
-               textScale, labelColor, kMainItems[i], false);
-      drawArrow(hud, menuX + menuW - w * 0.045f, y + buttonH * 0.34f,
-                buttonH * 0.30f, labelColor);
-    }
-
-    const float cardX = w * 0.535f;
-    const float cardY = h * 0.345f;
-    const float cardW = w * 0.39f;
-    const float cardH = h * 0.405f;
-    angularPanel(hud, cardX, cardY, cardW, cardH, kInkPanel, h * 0.025f);
-    drawSectionLabel(hud, cardX + w * 0.035f, cardY + h * 0.035f, hintScale,
-                     ui.mainIndex < 2 ? "TRAIL SELECT" : "RIDE CONTROL");
-    drawMountainIcon(hud, cardX + cardW * 0.34f, cardY + cardH * 0.19f,
-                     cardW * 0.34f, cardH * 0.24f,
-                     ui.mainIndex == 0 ? kInkAccent : kInkWhite);
-
-    const char* detailTitle = "PLAYGROUND";
-    const char* detailA = "OPEN PARK SESSION";
-    const char* detailB = "PRACTICE TRICKS AND";
-    const char* detailC = "EXPLORE THE FEATURES";
+    // The list, the dial, and a two-line note about whatever is highlighted.
+    const char* noteA = "OPEN PARK SESSION";
+    const char* noteB = "PRACTICE AND EXPLORE";
     if (ui.mainIndex == 1) {
-      detailTitle = "TIME TRIAL";
-      detailA = "DOWNHILL RACE";
-      detailB = "CHASE THE CLOCK";
-      detailC = "FIND A CLEAN LINE";
+      noteA = "DOWNHILL RACE";
+      noteB = "CHASE THE CLOCK";
     } else if (ui.mainIndex == 2) {
-      detailTitle = "RIDE SETTINGS";
-      detailA = "AUDIO AND GAMEPLAY";
-      detailB = "TUNE THE RIDE TO";
-      detailC = "YOUR PREFERENCE";
+      noteA = "A LONG MOUNTAIN RUN";
+      noteB = "SUMMIT TO VALLEY";
     } else if (ui.mainIndex == 3) {
-      detailTitle = "QUIT TRAILS";
-      detailA = "END THIS SESSION";
-      detailB = "YOUR NEXT RUN";
-      detailC = "IS JUST A RIDE AWAY";
+      noteA = "AUDIO AND GAMEPLAY";
+      noteB = "TUNE THE RIDE";
+    } else if (ui.mainIndex == 4) {
+      noteA = "END THIS SESSION";
+      noteB = "RIDE AGAIN SOON";
     }
-    centeredIn(hud, cardX, cardW, cardY + cardH * 0.56f, scale + 2.0f,
-               kInkWhite, detailTitle, false);
-    centeredIn(hud, cardX, cardW, cardY + cardH * 0.72f, hintScale,
-               kInkAccent, detailA, false);
-    centeredIn(hud, cardX, cardW, cardY + cardH * 0.82f, hintScale,
-               kInkGrey, detailB, false);
-    centeredIn(hud, cardX, cardW, cardY + cardH * 0.91f, hintScale,
-               kInkGrey, detailC, false);
-
-    centered(hud, w, h * 0.91f, hintScale, kInkGrey,
-             ui.gamepad ? "D-PAD CHOOSE   A SELECT   B BACK"
-                        : "UP DOWN CHOOSE   ENTER SELECT   ESC BACK",
-             false);
+    const DialMenu menu{kMainItems,   kMainCount, ui.mainIndex, "CHOOSE YOUR RIDE",
+                        "DOWNHILL MTB", noteA,      noteB};
+    drawDialMenu(hud, w, h, scale, ui.gamepad, menu);
   } else if (ui.screen == Screen::kSettings) {
     const float panelX = w * 0.14f;
     const float panelY = h * 0.205f;
@@ -334,6 +393,18 @@ void drawMenu(Hud& hud, const UiState& ui, int width, int height) {
              kInkWhite, "SETTINGS", false);
     hud.text(panelX + w * 0.14f, panelY + h * 0.125f, hintScale,
              kInkGrey, "TUNE YOUR RIDE", false);
+    // The motif carried through: a small dial reads the highlighted setting.
+    {
+      float frac = 0.0f;
+      if (ui.settingsIndex < 3) {
+        frac = ui.volumes[ui.settingsIndex];
+      } else if (ui.settingsIndex == 3) {
+        frac = static_cast<float>(ui.difficulty) / 2.0f;
+      } else if (ui.settingsIndex == 4) {
+        frac = ui.vsync ? 1.0f : 0.0f;
+      }
+      drawDial(hud, panelX + panelW - w * 0.10f, panelY + h * 0.115f, h * 0.052f, frac);
+    }
     hud.rect(panelX + w * 0.04f, panelY + h * 0.205f,
              panelW - w * 0.08f, 1.5f, kInkMuted);
 
@@ -380,57 +451,10 @@ void drawMenu(Hud& hud, const UiState& ui, int width, int height) {
                         : "LEFT RIGHT ADJUST   ESC BACK",
              false);
   } else {
-    const bool paused = ui.screen == Screen::kPaused;
-    const char* const* items = paused ? kPauseItems : kMainItems;
-    const int count = paused ? kPauseCount : kMainCount;
-    const int selected = paused ? ui.pauseIndex : ui.mainIndex;
-    drawBrandMark(hud, w * 0.11f, h * 0.105f, w * 0.075f, h * 0.075f);
-    hud.text(w * 0.205f, h * 0.12f, scale + 2.0f, kInkWhite, "TRAILS", false);
-    hud.text(w * 0.72f, h * 0.14f, hintScale, kInkAccent,
-             paused ? "RIDE PAUSED" : "MENU", false);
-
-    const float panelX = w * 0.12f;
-    const float panelY = h * 0.27f;
-    const float panelW = w * 0.76f;
-    const float panelH = h * 0.55f;
-    angularPanel(hud, panelX, panelY, panelW, panelH, kInkPanel, h * 0.025f);
-    drawSectionLabel(hud, panelX + w * 0.055f, panelY + h * 0.045f,
-                     hintScale, paused ? "SESSION" : "NAVIGATION");
-    const float rowH = h * 0.078f;
-    const float rowStart = panelY + h * 0.13f;
-    for (int i = 0; i < count; ++i) {
-      const float y = rowStart + static_cast<float>(i) * rowH;
-      const bool isSelected = i == selected;
-      if (isSelected) {
-        angularPanel(hud, panelX + w * 0.04f, y, w * 0.38f, rowH * 0.78f,
-                     kInkBar, rowH * 0.15f);
-        hud.rect(panelX + w * 0.055f, y + rowH * 0.14f,
-                 w * 0.003f, rowH * 0.50f, kInkAccent);
-      }
-      hud.text(panelX + w * 0.085f,
-               y + (rowH * 0.78f - Hud::glyphHeight(textScale)) * 0.5f,
-               textScale, isSelected ? kInkWhite : kInkGrey, items[i], false);
-      if (isSelected) {
-        drawArrow(hud, panelX + w * 0.37f, y + rowH * 0.28f,
-                  rowH * 0.23f, kInkAccent);
-      }
-    }
-    hud.rect(panelX + panelW * 0.51f, panelY + h * 0.11f, 1.5f,
-             panelH - h * 0.22f, kInkMuted);
-    drawMountainIcon(hud, panelX + panelW * 0.64f, panelY + h * 0.13f,
-                     panelW * 0.20f, panelH * 0.22f, kInkAccent);
-    const float infoX = panelX + panelW * 0.55f;
-    const float infoW = panelW * 0.42f;
-    centeredIn(hud, infoX, infoW, panelY + panelH * 0.52f, scale + 1.0f,
-               kInkWhite, paused ? "TAKE A BREATHER" : "READY TO RIDE", false);
-    centeredIn(hud, infoX, infoW, panelY + panelH * 0.65f, hintScale,
-               kInkGrey, paused ? "YOUR RUN IS ON HOLD" : "PICK A TRAIL", false);
-    centeredIn(hud, infoX, infoW, panelY + panelH * 0.75f, hintScale,
-               kInkGrey, "RIDE EXPLORE IMPROVE", false);
-    centered(hud, w, h * 0.91f, hintScale, kInkGrey,
-             ui.gamepad ? "D-PAD CHOOSE   A SELECT   B BACK"
-                        : "UP DOWN CHOOSE   ENTER SELECT   ESC BACK",
-             false);
+    // The pause screen, in the same dial motif as the main menu.
+    const DialMenu menu{kPauseItems, kPauseCount, ui.pauseIndex, "SESSION",
+                        "RIDE PAUSED", "TAKE A BREATHER", "YOUR RUN IS ON HOLD"};
+    drawDialMenu(hud, w, h, scale, ui.gamepad, menu);
   }
 
   hud.end();

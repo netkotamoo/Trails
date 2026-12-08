@@ -22,6 +22,7 @@ enum class MapId : int {
   kHill = 0,        // the procedural hillside, off-menu
   kSlopestyle = 1,  // the menu's PLAYGROUND
   kDownhill = 2,    // the menu's TIME TRIAL
+  kAlpine = 3,      // the menu's ALPINE PARK, the big authored descent
 };
 
 void setMap(MapId id);

@@ -4,6 +4,7 @@
 #include <vector>
 
 #include <glm/glm.hpp>
+#include <glm/gtc/quaternion.hpp>
 
 namespace trails::physics {
 
@@ -18,9 +19,9 @@ struct SphereCast {
 /** A thin, self-contained wrapper around a Jolt PhysicsSystem.
  *
  * It owns the allocator, job system and the world itself so that no other file
- * in the game has to include Jolt. This is the foundation the terrain colliders,
- * props, debris and ragdolls will be added to; for now it exists to prove the
- * integration actually steps a body. */
+ * in the game has to include Jolt. It holds the ridable ground, the obstacle
+ * scenery (trees and rocks) the bike bounces off, and the dynamic boxes a crash
+ * turns the wreck and rider into. */
 class World {
  public:
   World();
@@ -37,6 +38,23 @@ class World {
   /** Height of the centre of mass of the most recently added box, in metres. */
   float boxY() const;
 
+  /**
+   * Add a dynamic box that is meant to move, seeded with a pose and a velocity:
+   * a wreck or a body. `position` is the centre of mass, `rotation` its
+   * orientation, `halfExtent` the box's half-sizes and the two velocities the
+   * state it starts the fall from. Returns a handle for the accessors below, or
+   * -1 if the shape could not be built.
+   */
+  int addDynamicBox(const glm::vec3& position, const glm::quat& rotation,
+                    const glm::vec3& halfExtent, const glm::vec3& velocity,
+                    const glm::vec3& angularVelocity);
+
+  /** Reads a dynamic box's current pose. False if the handle is stale. */
+  bool bodyTransform(int handle, glm::vec3& outPosition, glm::quat& outRotation) const;
+
+  /** Removes every dynamic box added by addDynamicBox(), for a fresh crash. */
+  void clearDynamics();
+
   /** Add a static triangle mesh. `positions` is xyz triplets and `indices` are
    *  three per triangle. With `obstacle` false the mesh is ridable ground, on
    *  the non-moving layer; with it true the mesh is scenery the bike is meant
@@ -48,6 +66,11 @@ class World {
 
   /** Remove every obstacle mesh, so a new map can install its own scenery. */
   void clearObstacles();
+
+  /** Remove every ridable-ground mesh, so a new map can install its own. Only
+   *  a live world puts ground in Jolt; the bike rides the height field, but a
+   *  ragdoll has to land on something. */
+  void clearGround();
 
   /** Sweep a sphere of `radius` from `centre` along `motion` against the
    *  obstacles only (never the ridable ground). Used by the bike to feel its

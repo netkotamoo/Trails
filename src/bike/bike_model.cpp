@@ -178,6 +178,17 @@ glm::mat4 bikeFrameMatrix(const Bike& bike) {
 }
 
 glm::mat4 bikeRiderMatrix(const Bike& bike) {
+  if (bike.ragdollActive()) {
+    // The rider is a thrown body now. The model is authored sitting on the bike,
+    // so shift it by the seat offset and place that point on the body's pose;
+    // after that it falls with the box rather than with the frame.
+    const glm::vec3 seat(0.0f, bike::kBodySeatUp, -bike::kBodySeatBack);
+    return glm::translate(glm::mat4(1.0f), bike.riderPosition()) *
+           glm::mat4_cast(bike.riderOrientation()) *
+           glm::translate(glm::mat4(1.0f), -seat) *
+           glm::scale(glm::mat4(1.0f), glm::vec3(bike::kModelScale));
+  }
+
   glm::mat4 model = bikeFrameMatrix(bike);
   if (!bike.crashed()) return model;
 

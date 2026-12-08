@@ -80,6 +80,28 @@ inline constexpr float kWalkBlend = 0.35f;
 inline constexpr float kMaxLength = 900.0f;
 /** Cairns stand this far off the line, so you ride past them rather than through. */
 inline constexpr float kCairnOffset = 2.5f;
+
+// --- R2: the start gate, the run clock and the ghost ------------------------
+/** The start gate is a banner straddling the trail at the spawn. Half its width
+ *  is this many metres to either side of the line, so it frames the opening. */
+inline constexpr float kStartGateHalfWidth = 3.2f;
+/** The gate posts stand this tall. */
+inline constexpr float kStartGateHeight = 3.4f;
+/**
+ * The clock is armed at the trailhead and starts the moment the rider is this
+ * far past the spawn. Timing from the first frame instead would fold the
+ * rider's reaction into the run; timing from the gate is what "a working time"
+ * means - the descent is measured from the line, not from the menu.
+ */
+inline constexpr float kStartGateRadius = 4.0f;
+/** How long a fresh split stays called out on the HUD, in seconds. */
+inline constexpr float kSplitFlashSeconds = 2.5f;
+/**
+ * How often a run records the rider's pose for the ghost, in seconds. 30 Hz is
+ * smooth enough to replay and keeps a multi-minute descent to a few thousand
+ * samples.
+ */
+inline constexpr float kGhostSampleSeconds = 1.0f / 30.0f;
 }  // namespace track
 
 // --- Simulation -------------------------------------------------------------
@@ -118,6 +140,10 @@ inline constexpr float kSusDamping    = 680.0f;  // N/(m/s)
 inline constexpr float kAxleY         = -0.78f;
 inline constexpr float kMountY        = kAxleY + kSusRestLength;
 inline constexpr float kPitchInertia  = 26.0f;   // kg*m^2 about the axle line
+/** The rider is set down this far above the surface at the start of a run, so
+ *  the first thing that happens is a short drop onto the suspension instead of
+ *  beginning already at rest - which reads as the bike being glued down. */
+inline constexpr float kSpawnLift     = 0.75f;   // m
 
 // Pedal / brake / steering authority.
 // Strong legs, capped legs. The low end (kPedalForce) is what you feel pulling
@@ -281,6 +307,29 @@ inline constexpr float kTumbleSpin     = 6.4f;  // rad/s end-over-end
  * seconds until it respawned. Tied to the spin, the twist dies with it.
  */
 inline constexpr float kTumbleTwistRatio = 0.27f;
+
+// --- Ragdoll ----------------------------------------------------------------
+// When the world is live, a crash hands the bike and the rider to Jolt as two
+// separate dynamic boxes: they are then thrown where their momentum and the
+// ground take them instead of playing a canned tumble. The scripted sequence
+// above is still the fallback for a bike with no world under it (the self-test
+// drives one), so nothing here is on the critical path of a headless run.
+/** Half-sizes of the wreck box that stands in for the tumbling bike. */
+inline constexpr float kWreckHalfZ      = 0.58f;  // nose to tail
+inline constexpr float kWreckHalfY      = 0.26f;
+inline constexpr float kWreckHalfX      = 0.13f;
+/** Half-sizes of the rider's body box. */
+inline constexpr float kBodyHalfX       = 0.20f;
+inline constexpr float kBodyHalfY       = 0.32f;
+inline constexpr float kBodyHalfZ       = 0.20f;
+/** Where the rider's box starts relative to the bike, in chassis space. */
+inline constexpr float kBodySeatUp      = 0.75f;
+inline constexpr float kBodySeatBack    = 0.15f;
+/** Upward kick handed to both bodies on a crash, m/s. The bike keeps most of
+ *  the rider's forward momentum; the body is thrown a touch further. */
+inline constexpr float kRagdollUpKick   = 2.6f;
+inline constexpr float kWreckSpin       = 5.0f;   // rad/s of tumble seeded at the crash
+inline constexpr float kBodySpin        = 6.5f;
 }  // namespace bike
 
 // --- Milestone 4: tricks and scoring -----------------------------------------

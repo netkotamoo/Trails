@@ -1,6 +1,7 @@
 #include "app/app.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -8,6 +9,7 @@
 
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/quaternion.hpp>
 
 #include "audio/audio.hpp"
 #include "bike/bike.hpp"
@@ -93,16 +95,106 @@ glm::vec4 awardColor(const TrickAward& award) {
   return glm::vec4(1.0f);
 }
 
+/** One recorded pose of the rider, kept so the best run can be replayed as a
+ *  ghost. It is the chassis origin and full attitude, so the ghost banks and
+ *  pitches down the trail exactly as the run that set it did. */
+struct GhostFrame {
+  glm::vec3 position{0.0f};
+  glm::quat orientation{1.0f, 0.0f, 0.0f, 0.0f};
+};
+
+/** The race state the overlay needs this frame, gathered so drawHud's argument
+ *  list stays readable. `total == 0` means a free ride: no clock, no splits. */
+struct RaceHud {
+  int passed = 0;          // cairns claimed this run
+  int total = 0;           // cairns on the route
+  bool started = false;    // the rider has crossed the start gate
+  double clock = 0.0;      // seconds on the run clock
+  float splitFlash = 0.0f; // seconds left of the split call-out
+  int splitIndex = 0;      // which cairn the last split belongs to
+  double splitTime = 0.0;
+  bool hasBest = false;
+  double best = 0.0;
+  bool justFinished = false;
+  double finishTime = 0.0;
+};
+
+/** "M:SS.CC": the run clock straight. The font carries exactly the digits and
+ *  the two punctuation marks this needs, which is what fixes the format. */
+std::string timeText(double seconds) {
+  if (!(seconds > 0.0)) seconds = 0.0;  // also catches NaN
+  const int centis = static_cast<int>(std::floor(seconds * 100.0));
+  const int minutes = centis / 6000;
+  const int secs = (centis / 100) % 60;
+  const int rest = centis % 100;
+  char buffer[32];
+  std::snprintf(buffer, sizeof(buffer), "%d:%02d.%02d", minutes, secs, rest);
+  return std::string(buffer);
+}
+
+void centeredText(Hud& hud, int width, float y, float scale, const glm::vec4& color,
+                  const std::string& value, bool shadow = true) {
+  hud.text((static_cast<float>(width) - Hud::textWidth(scale, value)) * 0.5f, y, scale,
+           color, value, shadow);
+}
+
 /**
- * Speedometer bottom right, session score top right, cairn progress top left,
- * award popups bottom centre, control hints bottom left. Glyph scales are whole
- * numbers so the 5x7 bitmap stays crisp. The hint wording follows whichever
- * device is driving, which is what the brief means by prompts switching when
- * the device changes.
+ * The analog speedometer: a dark dial ringed with ticks, a red needle and a
+ * digital readout in the middle, drawn entirely from the HUD's discs and
+ * triangles so it costs no art. `speedMax` pins the needle at the top of the
+ * sweep. The layout echoes the reference dial: ticks from low-left to
+ * low-right over the top, the number sitting inside the lower half.
+ */
+void drawGauge(Hud& hud, float cx, float cy, float radius, float speed, float speedMax) {
+  constexpr float kPi = 3.14159265358979323846f;
+  const float startAngle = -kPi * (2.0f / 3.0f);  // -120 deg: low left
+  const float endAngle = kPi * (2.0f / 3.0f);     // +120 deg: low right
+  const glm::vec2 centre(cx, cy);
+
+  // Dial: a dark disc inside a lighter rim.
+  hud.circle(cx, cy, radius, glm::vec4(0.070f, 0.082f, 0.090f, 0.80f));
+  hud.circle(cx, cy, radius * 0.94f, glm::vec4(0.020f, 0.026f, 0.032f, 0.92f));
+
+  // Ticks: every tenth of the range, longer and brighter every third.
+  constexpr int kTicks = 12;
+  for (int i = 0; i <= kTicks; ++i) {
+    const float t = static_cast<float>(i) / static_cast<float>(kTicks);
+    const float angle = startAngle + t * (endAngle - startAngle);
+    const glm::vec2 dir(std::sin(angle), -std::cos(angle));
+    const glm::vec2 perp(-dir.y, dir.x);
+    const bool major = (i % 3) == 0;
+    const float inner = radius * (major ? 0.66f : 0.74f);
+    const glm::vec2 tip = centre + dir * (radius * 0.88f);
+    const glm::vec2 a = centre + dir * inner + perp * (radius * (major ? 0.028f : 0.014f));
+    const glm::vec2 b = centre + dir * inner - perp * (radius * (major ? 0.028f : 0.014f));
+    const glm::vec4 color = major ? glm::vec4(0.94f, 0.95f, 0.96f, 0.92f)
+                                  : glm::vec4(0.55f, 0.60f, 0.63f, 0.70f);
+    hud.triangle(tip.x, tip.y, a.x, a.y, b.x, b.y, color);
+  }
+
+  // The needle, swept to the current speed.
+  const float frac = math::clamp(speed / std::max(speedMax, 1e-3f), 0.0f, 1.0f);
+  const float needle = startAngle + frac * (endAngle - startAngle);
+  const glm::vec2 ndir(std::sin(needle), -std::cos(needle));
+  const glm::vec2 nperp(-ndir.y, ndir.x);
+  const glm::vec2 tip = centre + ndir * (radius * 0.80f);
+  const glm::vec2 baseA = centre - ndir * (radius * 0.10f) + nperp * (radius * 0.055f);
+  const glm::vec2 baseB = centre - ndir * (radius * 0.10f) - nperp * (radius * 0.055f);
+  hud.triangle(tip.x, tip.y, baseA.x, baseA.y, baseB.x, baseB.y,
+               glm::vec4(0.95f, 0.16f, 0.13f, 1.0f));
+  hud.circle(cx, cy, radius * 0.075f, glm::vec4(0.90f, 0.91f, 0.94f, 1.0f));
+  hud.circle(cx, cy, radius * 0.040f, glm::vec4(0.10f, 0.11f, 0.13f, 1.0f));
+}
+
+/**
+ * Speedometer bottom right, run clock and splits top centre, session score top
+ * right, cairn progress top left, award popups bottom centre, control hints
+ * bottom left. Glyph scales are whole numbers so the 5x7 bitmap stays crisp.
+ * The hint wording follows whichever device is driving, which is what the brief
+ * means by prompts switching when the device changes.
  */
 void drawHud(Hud& hud, const Bike& bike, const std::vector<HudPopup>& popups, int width,
-             int height, bool gamepad, int checkpointsPassed, int checkpointTotal,
-             float fade) {
+             int height, bool gamepad, const RaceHud& race, float fade) {
   hud.begin(width, height);
 
   const float scale = math::clamp(std::round(static_cast<float>(height) / 360.0f), 2.0f, 4.0f);
@@ -119,8 +211,35 @@ void drawHud(Hud& hud, const Bike& bike, const std::vector<HudPopup>& popups, in
   // --- Cairn progress, top left -------------------------------------------
   // Quiet, at the edge: which checkpoint the next crash would return you to.
   const glm::vec4 gold(0.85f, 0.72f, 0.42f, 0.95f);
-  if (checkpointTotal > 0) hud.text(pad, pad, scale, gold,
-           "CAIRN " + integer(checkpointsPassed) + "/" + integer(checkpointTotal));
+  if (race.total > 0) {
+    hud.text(pad, pad, scale, gold,
+             "CAIRN " + integer(race.passed) + "/" + integer(race.total));
+  }
+
+  // --- The run clock and the splits, top centre ---------------------------
+  if (race.total > 0) {
+    const float clockScale = scale * 2.0f;
+    const glm::vec4 clockColor = race.started ? white : glm::vec4(1.0f, 1.0f, 1.0f, 0.45f);
+    centeredText(hud, width, pad, clockScale, clockColor,
+                 timeText(race.started ? race.clock : 0.0));
+    float clockY = pad + Hud::lineAdvance(clockScale);
+    if (race.hasBest) {
+      centeredText(hud, width, clockY, scale, glm::vec4(0.85f, 0.72f, 0.42f, 0.90f),
+                   "BEST " + timeText(race.best));
+      clockY += line;
+    }
+    if (race.splitFlash > 0.0f) {
+      const float alpha =
+          math::clamp01(race.splitFlash / std::max(track::kSplitFlashSeconds, 1e-3f));
+      centeredText(hud, width, clockY, scale, glm::vec4(0.62f, 0.86f, 1.0f, 0.35f + 0.65f * alpha),
+                   "SPLIT " + integer(race.splitIndex) + "  " + timeText(race.splitTime));
+      clockY += line;
+    }
+    if (race.justFinished) {
+      centeredText(hud, width, clockY, scale, glm::vec4(0.62f, 1.0f, 0.66f, 1.0f),
+                   "FINISH " + timeText(race.finishTime));
+    }
+  }
 
   // --- Session scoreboard, top right --------------------------------------
   float y = pad;
@@ -134,11 +253,21 @@ void drawHud(Hud& hud, const Bike& bike, const std::vector<HudPopup>& popups, in
                  "COMBO X" + integer(bike.comboMultiplier()));
   }
 
-  // --- Speedometer, bottom right -------------------------------------------
-  const float speedScale = scale * 2.0f;
-  const int kmh = static_cast<int>(std::lround(bike.speed() * 3.6f));
-  rightAligned(static_cast<float>(height) - pad - Hud::glyphHeight(speedScale), speedScale,
-               glm::vec4(1.0f, 1.0f, 1.0f, 1.0f), integer(kmh) + " KM/H");
+  // --- Speedometer gauge, bottom right ------------------------------------
+  {
+    const float radius =
+        std::min(static_cast<float>(width), static_cast<float>(height)) * 0.095f;
+    const float gx = static_cast<float>(width) - pad - radius;
+    const float gy = static_cast<float>(height) - pad - radius;
+    drawGauge(hud, gx, gy, radius, bike.speed(), bike::kMaxSpeed * 1.35f);
+
+    const std::string value = integer(static_cast<int>(std::lround(bike.speed() * 3.6f)));
+    const float numberScale = scale * 2.0f;
+    hud.text(gx - Hud::textWidth(numberScale, value) * 0.5f, gy + radius * 0.28f,
+             numberScale, white, value, false);
+    hud.text(gx - Hud::textWidth(scale, "KM/H") * 0.5f, gy + radius * 0.58f, scale,
+             glm::vec4(1.0f, 1.0f, 1.0f, 0.70f), "KM/H", false);
+  }
 
   // --- Control hints, bottom left ------------------------------------------
   const glm::vec4 hint(1.0f, 1.0f, 1.0f, 0.72f);
@@ -236,6 +365,17 @@ int runSelfTest() {
            "clearance " + number(clearance) + " m, expected " + number(restHeight) + " m");
   }
 
+  // The run deliberately opens a touch above the dirt, so the rider drops onto
+  // the suspension rather than starting glued to it.
+  {
+    Bike bike;
+    bike.reset(terrain::spawnPoint(), 0.0f);
+    const float groundY = terrain::height(bike.position().x, bike.position().z);
+    const float lift = bike.position().y - groundY - restHeight;
+    report("the rider starts a little above the ground and drops in",
+           std::abs(lift - bike::kSpawnLift) < 0.01f, "spawn lift " + number(lift) + " m");
+  }
+
   // --- Riding --------------------------------------------------------------
   {
     Bike bike;
@@ -248,12 +388,16 @@ int runSelfTest() {
     float hoverAtZ = 0.0f;
     int airborneFrames = 0;
     float peakSpeed = 0.0f;
+    bool touchedDown = false;  // the spawn drop-in is on purpose, not a hover
     for (int i = 0; i < 960; ++i) {  // 8 s
       bike.step(input, sim::kFixedDt);
       const float groundY = terrain::height(bike.position().x, bike.position().z);
       const float clearance = bike.position().y - groundY;
       worstClearance = std::min(worstClearance, clearance);
-      if (clearance - restHeight > worstHover) {
+      // Ignore the opening drop from the raised spawn; judge hover only once
+      // the rider has met the ground and from then on.
+      if (clearance - restHeight < 0.10f) touchedDown = true;
+      if (touchedDown && clearance - restHeight > worstHover) {
         worstHover = clearance - restHeight;
         hoverAtZ = bike.position().z;
       }
@@ -318,6 +462,12 @@ int runSelfTest() {
     const BikeInput parked;         // no throttle: the rider is not pedalling
     BikeInput turn = parked;
     turn.steer = 1.0f;              // full right lock
+    // Let the raised spawn drop-in play out first: the parked creep being
+    // measured is the steady state once both bikes are resting on the dirt.
+    for (int i = 0; i < 120; ++i) {
+      still.step(parked, sim::kFixedDt);
+      steered.step(parked, sim::kFixedDt);
+    }
     for (int i = 0; i < 60; ++i) {  // 0.5 s
       still.step(parked, sim::kFixedDt);
       steered.step(turn, sim::kFixedDt);
@@ -387,12 +537,12 @@ int runSelfTest() {
            "impact 12.0 m/s");
 
     LandingSample badSpin = clean;
-    badSpin.spinRate = 9.0f;
+    badSpin.spinRate = 11.0f;
     badSpin.impactSpeed = 6.0f;
     const LandingVerdict spinVerdict = Bike::judgeLanding(badSpin);
     report("still spinning hard when the wheels touch crashes (factor 3b)",
            spinVerdict.crash && spinVerdict.factor == LandingFactor::kResidualSpin,
-           "spin 9.0 rad/s at 6.0 m/s");
+           "spin 11.0 rad/s at 6.0 m/s");
   }
 
   // A scripted hop: settle, charge the springs, let go, then hold `air` for
@@ -1006,11 +1156,18 @@ int runSelfTest() {
     const tuning::Values medium = tuning::valuesFor(tuning::Level::kMedium);
     const tuning::Values assisted = tuning::valuesFor(tuning::Level::kAssisted);
 
-    report("the harsh grade is byte for byte the tuning the game shipped with",
-           harsh.crashUpAngle == 0.785f && harsh.crashImpactSpeed == 9.5f &&
-               harsh.crashSpinRate == 7.5f,
-           "up " + number(harsh.crashUpAngle) + " rad, impact " +
-               number(harsh.crashImpactSpeed) + " m/s");
+    report("the three grades are named EASY, MEDIUM and HARSH",
+           std::string(tuning::label(tuning::Level::kAssisted)) == "EASY" &&
+               std::string(tuning::label(tuning::Level::kMedium)) == "MEDIUM" &&
+               std::string(tuning::label(tuning::Level::kHarsh)) == "HARSH",
+           "easiest is EASY, hardest is HARSH");
+
+    report("the hardest grade is the strictest one, threshold by threshold",
+           harsh.crashUpAngle < medium.crashUpAngle &&
+               harsh.crashImpactSpeed < medium.crashImpactSpeed &&
+               harsh.crashSpinRate < medium.crashSpinRate,
+           "harsh up " + number(harsh.crashUpAngle) + " rad vs medium " +
+               number(medium.crashUpAngle) + " rad");
 
     report("each easier grade is at least as forgiving, threshold by threshold",
            assisted.crashUpAngle >= medium.crashUpAngle &&
@@ -1025,7 +1182,7 @@ int runSelfTest() {
     // A landing that is judged one way at one grade must be judged the other
     // way at another; otherwise the setting is decoration.
     LandingSample rough;
-    rough.upAngle = 1.0f;  // between harsh' 0.785 and assisted's 1.20
+    rough.upAngle = 1.0f;  // between harsh' 0.95 and medium's 1.20
     rough.headingError = 0.0f;
     rough.impactSpeed = 1.0f;
     rough.spinRate = 0.0f;
@@ -1042,13 +1199,13 @@ int runSelfTest() {
     tuning::setLevel(tuning::Level::kHarsh);  // the shipped feel for anything after
   }
 
-  // --- Milestone 5: the two authored tracks ---------------------------------
+  // --- Milestone 5: the three authored tracks -------------------------------
   {
-    // The menu's PLAYGROUND is the slopestyle park and its TIME TRIAL is the
-    // downhill park. Both arrive as baked height fields carried inside the
-    // binary, so these checks are about the bake surviving the trip in - and
-    // about the field behaving like ground once it is there, which is the part
-    // the physics depends on.
+    // The menu's PLAYGROUND is the slopestyle park, its TIME TRIAL is the
+    // downhill park and its ALPINE PARK is the long authored descent. All three
+    // arrive as baked height fields carried inside the binary, so these checks
+    // are about the bake surviving the trip in - and about the field behaving
+    // like ground once it is there, which is the part the physics depends on.
     const auto checkPark = [&report](terrain::MapId id) {
       terrain::setMap(id);
       const std::string name = terrain::mapName(id);
@@ -1072,7 +1229,7 @@ int runSelfTest() {
              "lowest " + number(lowest) + " m, highest " + number(highest) + " m");
 
       // One colour across the whole map would mean the painted colour grid did
-      // not survive the bake; both parks are hand-painted, so they never are.
+      // not survive the bake; the parks are hand-painted, so they never are.
       const glm::vec3 first = surface.vertices[0].color;
       bool painted = false;
       for (size_t i = 1; i < surface.vertices.size(); ++i) {
@@ -1123,13 +1280,17 @@ int runSelfTest() {
 
     const glm::vec3 slopestyleStart = checkPark(terrain::MapId::kSlopestyle);
     const glm::vec3 downhillStart = checkPark(terrain::MapId::kDownhill);
+    const glm::vec3 alpineStart = checkPark(terrain::MapId::kAlpine);
 
-    report("the two parks start their riders in different places",
-           glm::distance(slopestyleStart, downhillStart) > 10.0f,
+    report("the three parks start their riders in different places",
+           glm::distance(slopestyleStart, downhillStart) > 10.0f &&
+               glm::distance(slopestyleStart, alpineStart) > 10.0f &&
+               glm::distance(downhillStart, alpineStart) > 10.0f,
            "playground " + number(slopestyleStart.x) + ", " + number(slopestyleStart.z) +
-               "; time trial " + number(downhillStart.x) + ", " + number(downhillStart.z));
+               "; time trial " + number(downhillStart.x) + ", " + number(downhillStart.z) +
+               "; alpine " + number(alpineStart.x) + ", " + number(alpineStart.z));
 
-    // Swapping worlds is just setMap(), so the two tracks have to be genuinely
+    // Swapping worlds is just setMap(), so the tracks have to be genuinely
     // different ground rather than the same hill wearing a different label.
     float biggestGap = 0.0f;
     for (int i = 0; i < 5; ++i) {
@@ -1138,8 +1299,11 @@ int runSelfTest() {
       const float playground = terrain::height(p, p);
       terrain::setMap(terrain::MapId::kDownhill);
       biggestGap = std::max(biggestGap, std::abs(playground - terrain::height(p, p)));
+      terrain::setMap(terrain::MapId::kAlpine);
+      biggestGap = std::max(biggestGap, std::abs(playground - terrain::height(p, p)));
     }
-    report("the two parks are different worlds, not one hill twice", biggestGap > 1.0f,
+    report("the three parks are different worlds, not one hill three times",
+           biggestGap > 1.0f,
            "biggest difference " + number(biggestGap) + " m over 5 points");
 
     // And the hillside the physics was tuned on is still there to be asked for.
@@ -1151,18 +1315,19 @@ int runSelfTest() {
            "top " + number(topY) + " m -> bottom " + number(bottomY) + " m");
   }
 
-  // --- R1: the derived checkpoints and finish ------------------------------
-  // Nothing about a track's checkpoints is authored: they are walked out of the
-  // map's own fall line at load. These checks are about that walk being sane on
-  // each park - a real line, markers on the ground, spaced out down the hill -
-  // and about a crash respecting the last cairn instead of the trailhead.
+  // --- R1: the checkpoints and finish --------------------------------------
+  // The two TSL1 parks have their checkpoints walked out of the map's own fall
+  // line at load; the alpine park carries the line its author plotted inside
+  // the file. These checks are about either route being sane on each park - a
+  // real line, markers on the ground, spaced out down the hill - and about a
+  // crash respecting the last cairn instead of the trailhead.
   {
     const auto checkRoute = [&report](terrain::MapId id) {
       terrain::setMap(id);
       const std::string name = terrain::mapName(id);
       const terrain::TrackRoute& route = terrain::trackRoute();
 
-      report(name + " derives a runnable line from its own geometry", route.valid,
+      report(name + " carries a runnable line of checkpoints and a finish", route.valid,
              route.valid ? integer(static_cast<int>(route.checkpoints.size())) +
                                " cairns and a finish"
                          : "no line found");
@@ -1211,6 +1376,7 @@ int runSelfTest() {
            !freeRide.valid && freeRide.checkpoints.empty() && freeRideMarkers.indices.empty(),
            terrain::mapSummary());
     checkRoute(terrain::MapId::kDownhill);
+    checkRoute(terrain::MapId::kAlpine);
 
     // A crash after a cairn comes back to the cairn, not to the top. This uses
     // the Milestone 3 crash sequence, which is the proven deterministic one.
@@ -1331,6 +1497,48 @@ int runSelfTest() {
            "stopped at z " + number(stoppedZ) + " m, wall at " + number(wallZ) + " m");
   }
 
+  // --- The alpine trailhead is rideable ------------------------------------
+  // The author sets the start chalet down over the spawn, so the baker lifts its
+  // deck and ramps into the terrain height field. Without that the wheels find
+  // nothing under them while the chassis is stuck fast against the deck, and the
+  // run is over before it begins: the bike reads as embedded at 0 km/h.
+  {
+    terrain::setMap(terrain::MapId::kAlpine);
+    MeshData deco;
+    terrain::buildDecoration(deco);
+    std::vector<float> positions;
+    positions.reserve(deco.vertices.size() * 3);
+    for (const Vertex& v : deco.vertices) {
+      positions.push_back(v.position.x);
+      positions.push_back(v.position.y);
+      positions.push_back(v.position.z);
+    }
+    physics::World world;
+    world.addStaticMesh(positions, deco.indices, /*obstacle=*/true);
+
+    const glm::vec3 start = terrain::spawnPoint();
+    const glm::vec3 resting(start.x, terrain::height(start.x, start.z) + Bike::restHeightAboveGround(),
+                            start.z);
+    const physics::SphereCast probe =
+        world.castSphere(resting, bike::kChassisRadius, glm::vec3(0.0f));
+    report("the bike does not start embedded in the alpine trailhead", !probe.hit,
+           probe.hit ? "the chassis overlaps the scenery by " + number(probe.fraction)
+                     : "the chassis is clear");
+
+    Bike rider;
+    rider.reset(start, 0.0f);
+    rider.setWorld(&world);
+    BikeInput go;
+    go.throttle = 1.0f;
+    for (int i = 0; i < 600; ++i) rider.step(go, sim::kFixedDt);  // 10 s
+
+    const glm::vec3 end = rider.position();
+    report("the alpine start is ground the bike can leave",
+           end.z > start.z + 10.0f && end.z < 400.0f,
+           "10 s of throttle from z " + number(start.z) + " reached z " + number(end.z) +
+               " at " + number(rider.speed()) + " m/s");
+  }
+
   std::printf("%s (%d failure%s)\n", failures == 0 ? "PASSED" : "FAILED", failures,
               failures == 1 ? "" : "s");
   return failures == 0 ? 0 : 1;
@@ -1412,6 +1620,21 @@ int runGame(const AppConfig& config) {
     terrain::buildMesh(data);
     const size_t surfaceTriangles = data.indices.size() / 3;
     terrainMesh.upload(data);
+    // The ridable surface goes into Jolt as well, on the non-moving layer. The
+    // bike itself never asks Jolt about the ground - its wheels raycast
+    // terrain::height() - but a crash hands the wreck and the rider to Jolt as
+    // dynamic bodies, and those need something solid to land on.
+    {
+      std::vector<float> positions;
+      positions.reserve(data.vertices.size() * 3);
+      for (const Vertex& v : data.vertices) {
+        positions.push_back(v.position.x);
+        positions.push_back(v.position.y);
+        positions.push_back(v.position.z);
+      }
+      world.clearGround();
+      world.addStaticMesh(positions, data.indices);
+    }
     data.clear();
     terrain::buildDecoration(data);
     const size_t sceneryTriangles = data.indices.size() / 3;
@@ -1489,6 +1712,31 @@ int runGame(const AppConfig& config) {
   int finishStage = 0;
   float finishTimer = 0.0f;
 
+  // --- R2: the run clock, the splits and the ghost -------------------------
+  // The clock is armed at the trailhead and starts the moment the rider clears
+  // the start gate, so the descent is timed from the line. The best run of the
+  // session is kept per map and replayed next time as a translucent ghost.
+  struct RaceRun {
+    bool started = false;
+    double clock = 0.0;         // seconds since the gate
+    int splitIndex = 0;         // cairn the last split belongs to (1-based)
+    double splitTime = 0.0;
+    float splitFlash = 0.0f;    // seconds the split call-out still shows
+    bool hasBest = false;
+    double best = 0.0;
+    bool justFinished = false;
+    double finishTime = 0.0;
+    std::vector<GhostFrame> record;  // this run, sampled against the clock
+  };
+  RaceRun race;
+  // Session bests, one slot per map id (Hill, Slopestyle, Downhill, Alpine).
+  std::vector<GhostFrame> ghostBest[4];
+  double bestTime[4] = {0.0, 0.0, 0.0, 0.0};
+  bool hasBestTime[4] = {false, false, false, false};
+  std::vector<GhostFrame> ghostPlayback;  // the best run, replayed this time
+  GhostFrame ghostPose;                   // interpolated ghost pose this frame
+  bool ghostVisible = false;
+
   /**
    * Puts the bike back on the trailhead of the current map and forgets the
    * frame-to-frame state that belongs to the world that was just left. Shared
@@ -1505,6 +1753,14 @@ int runGame(const AppConfig& config) {
     finishStage = 0;
     finishTimer = 0.0f;
     bike.clearAwards();
+    // A fresh run: re-arm the clock, clear the split, and load the ghost of
+    // this map's best run from the session store.
+    const int slot = static_cast<int>(terrain::map()) & 3;
+    ghostPlayback = ghostBest[slot];
+    race = RaceRun{};
+    race.hasBest = hasBestTime[slot];
+    race.best = bestTime[slot];
+    ghostVisible = false;
   };
 
   /**
@@ -1515,10 +1771,11 @@ int runGame(const AppConfig& config) {
   const auto applyAction = [&](MenuAction action) {
     switch (action) {
       case MenuAction::kPlay: {
-        // The menu's PLAYGROUND is the slopestyle park and its TIME TRIAL is
-        // the downhill park.
-        const terrain::MapId id = ui.pendingMap == 1 ? terrain::MapId::kDownhill
-                                                     : terrain::MapId::kSlopestyle;
+        // The menu's PLAYGROUND is the slopestyle park, its TIME TRIAL is the
+        // downhill park and its ALPINE PARK is the big authored descent.
+        const terrain::MapId id = ui.pendingMap == 2   ? terrain::MapId::kAlpine
+                                  : ui.pendingMap == 1 ? terrain::MapId::kDownhill
+                                                       : terrain::MapId::kSlopestyle;
         loadTerrain(id);
         ui.mapName = terrain::mapName(id);
         ui.loadingTotal = ui::kLoadingSeconds;
@@ -1612,10 +1869,24 @@ int runGame(const AppConfig& config) {
         int steps = 0;
         while (accumulator >= sim::kFixedDt && steps < sim::kMaxSteps) {
           bike.step(bikeInput, sim::kFixedDt);
+          world.step(sim::kFixedDt);
           accumulator -= sim::kFixedDt;
           ++steps;
         }
         if (steps >= sim::kMaxSteps) accumulator = 0.0;  // drop the backlog, stay real-time
+
+        // --- R2: the run clock and the ghost recording --------------------
+        // The clock counts simulated time, not wall time, so a stall cannot
+        // gift or steal a run: it moves exactly as far as the bike did. The
+        // ghost is sampled on that same clock, so it replays in step.
+        if (race.started) {
+          race.clock += static_cast<double>(steps) * static_cast<double>(sim::kFixedDt);
+          const int want = static_cast<int>(
+              race.clock / static_cast<double>(track::kGhostSampleSeconds));
+          while (static_cast<int>(race.record.size()) <= want) {
+            race.record.push_back(GhostFrame{bike.position(), bike.orientation()});
+          }
+        }
 
         // --- Feedback -----------------------------------------------------
         const float impact = bike.lastLandingImpact();
@@ -1634,34 +1905,80 @@ int runGame(const AppConfig& config) {
         }
         wasCrashed = bike.crashed();
 
-        // --- R1: the cairns and the finish --------------------------------
+        // --- R1/R2: the gate, the cairns and the finish -------------------
         // Measured on the ground plane; both zones are wide enough that a
         // rider following the fall line cannot thread past them. A tumbling
         // bike claims nothing until it is back on its wheels.
         const terrain::TrackRoute& route = terrain::trackRoute();
-        if (route.valid && !bike.crashed()) {
+        if (route.valid) {
           const glm::vec2 at(bike.position().x, bike.position().z);
-          if (checkpointsPassed < static_cast<int>(route.checkpoints.size())) {
-            const terrain::TrackStop& cairn = route.checkpoints[checkpointsPassed];
-            const float gap =
-                glm::distance(at, glm::vec2(cairn.position.x, cairn.position.z));
-            if (gap <= track::kCaptureRadius) {
-              // Claim it: a crash now returns here, and the chime says so.
-              bike.setRespawnPoint(cairn.position, cairn.yaw);
-              ++checkpointsPassed;
-              audio.play(Sfx::kCheckpoint, 1.0f);
+          // Arm the clock: the run is measured from the gate, not from the
+          // menu, so sitting at the trailhead costs nothing.
+          if (!race.started) {
+            const glm::vec3 spawn = terrain::spawnPoint();
+            if (glm::distance(at, glm::vec2(spawn.x, spawn.z)) > track::kStartGateRadius) {
+              race.started = true;
+              race.clock = 0.0;
+              race.record.clear();
             }
-          } else {
-            const float gap = glm::distance(
-                at, glm::vec2(route.finish.position.x, route.finish.position.z));
-            if (gap <= track::kFinishRadius) {
-              audio.play(Sfx::kCheckpoint, 1.0f);
-              finishStage = 1;  // out at the bottom...
-              finishTimer = 0.0f;
+          }
+          if (!bike.crashed()) {
+            if (checkpointsPassed < static_cast<int>(route.checkpoints.size())) {
+              const terrain::TrackStop& cairn = route.checkpoints[checkpointsPassed];
+              const float gap =
+                  glm::distance(at, glm::vec2(cairn.position.x, cairn.position.z));
+              if (gap <= track::kCaptureRadius) {
+                // Claim it: a crash now returns here, and the chime says so.
+                bike.setRespawnPoint(cairn.position, cairn.yaw);
+                ++checkpointsPassed;
+                // A split falls out of the claim: which cairn, and the clock.
+                race.splitIndex = checkpointsPassed;
+                race.splitTime = race.clock;
+                race.splitFlash = track::kSplitFlashSeconds;
+                audio.play(Sfx::kCheckpoint, 1.0f);
+              }
+            } else {
+              const float gap = glm::distance(
+                  at, glm::vec2(route.finish.position.x, route.finish.position.z));
+              if (gap <= track::kFinishRadius) {
+                audio.play(Sfx::kCheckpoint, 1.0f);
+                race.finishTime = race.clock;
+                race.justFinished = true;
+                // A new session best takes over as this map's ghost.
+                const int slot = static_cast<int>(terrain::map()) & 3;
+                if (!hasBestTime[slot] || race.clock < bestTime[slot]) {
+                  hasBestTime[slot] = true;
+                  bestTime[slot] = race.clock;
+                  ghostBest[slot] = race.record;
+                }
+                finishStage = 1;  // out at the bottom...
+                finishTimer = 0.0f;
+              }
             }
           }
         }
+
+        // --- R2: the ghost of the best run, replayed against the clock ----
+        ghostVisible = false;
+        if (race.started && !ghostPlayback.empty()) {
+          const double idx =
+              race.clock / static_cast<double>(track::kGhostSampleSeconds);
+          const int i0 = static_cast<int>(idx);
+          const int count = static_cast<int>(ghostPlayback.size());
+          if (i0 >= 0 && i0 < count) {
+            const int i1 = std::min(i0 + 1, count - 1);
+            const float f = static_cast<float>(idx - static_cast<double>(i0));
+            ghostPose.position =
+                glm::mix(ghostPlayback[static_cast<size_t>(i0)].position,
+                         ghostPlayback[static_cast<size_t>(i1)].position, f);
+            ghostPose.orientation =
+                glm::slerp(ghostPlayback[static_cast<size_t>(i0)].orientation,
+                           ghostPlayback[static_cast<size_t>(i1)].orientation, f);
+            ghostVisible = true;
+          }
+        }
       } else {
+        ghostVisible = false;
         // The hand-off runs on wall-clock time, not the fixed step, because it
         // is a screen effect. Out at the bottom, then back in at the top with
         // the session score intact - only the run's progress is reset.
@@ -1727,6 +2044,25 @@ int runGame(const AppConfig& config) {
     renderer.drawMesh(bikeRiderMesh, riderModel, riderAlpha);
     renderer.drawMesh(bikeWheelMesh, rearWheelModel, riderAlpha);
     renderer.drawMesh(bikeWheelMesh, frontWheelModel, riderAlpha);
+    // The ghost: a translucent replay of this map's best run, posed from the
+    // same meshes as the live bike so it reads as another rider on the line.
+    if (ui.screen == Screen::kPlaying && ghostVisible) {
+      const float anchor = Bike::restHeightAboveGround();
+      const glm::mat4 ghostModel =
+          glm::translate(glm::mat4(1.0f), ghostPose.position) *
+          glm::mat4_cast(ghostPose.orientation) *
+          glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -anchor, 0.0f)) *
+          glm::scale(glm::mat4(1.0f), glm::vec3(bike::kModelScale)) *
+          glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, anchor, 0.0f));
+      renderer.drawMesh(bikeFrameMesh, ghostModel, 0.40f);
+      renderer.drawMesh(bikeRiderMesh, ghostModel, 0.40f);
+      renderer.drawMesh(bikeWheelMesh,
+                        ghostModel * glm::translate(glm::mat4(1.0f), bike.wheelAxleLocal(0)),
+                        0.40f);
+      renderer.drawMesh(bikeWheelMesh,
+                        ghostModel * glm::translate(glm::mat4(1.0f), bike.wheelAxleLocal(1)),
+                        0.40f);
+    }
     renderer.endFrame();
 
     // --- Overlay: the HUD while riding, a screen over the top otherwise ---
@@ -1757,8 +2093,22 @@ int runGame(const AppConfig& config) {
       }
       const int checkpointTotal =
           static_cast<int>(terrain::trackRoute().checkpoints.size());
+      // The split call-out runs down on its own clock.
+      race.splitFlash = std::max(0.0f, race.splitFlash - frameDt);
+      RaceHud raceHud;
+      raceHud.passed = checkpointsPassed;
+      raceHud.total = checkpointTotal;
+      raceHud.started = race.started;
+      raceHud.clock = race.clock;
+      raceHud.splitFlash = race.splitFlash;
+      raceHud.splitIndex = race.splitIndex;
+      raceHud.splitTime = race.splitTime;
+      raceHud.hasBest = race.hasBest;
+      raceHud.best = race.best;
+      raceHud.justFinished = race.justFinished;
+      raceHud.finishTime = race.finishTime;
       drawHud(hud, bike, popups, framebufferWidth, framebufferHeight, ui.gamepad,
-              checkpointsPassed, checkpointTotal, finishFade);
+              raceHud, finishFade);
     } else if (ui.screen == Screen::kLoading) {
       drawLoading(hud, ui, framebufferWidth, framebufferHeight);
     } else {

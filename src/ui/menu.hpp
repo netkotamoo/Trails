@@ -54,7 +54,7 @@ struct UiState {
   float loadingTotal = 1.0f;
   std::string mapName = "TIME TRIAL";
 
-  /** Which track the player picked: 0 = time trial, 1 = playground. */
+  /** Which track the player picked: 0 = playground, 1 = time trial, 2 = alpine. */
   int pendingMap = 0;
 
   // --- Settings -------------------------------------------------------

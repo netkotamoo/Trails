@@ -36,15 +36,19 @@ namespace {
 
 using namespace JPH;
 
-// Three collision groups: the (static) ridable ground, the scenery the bike is
-// meant to bounce off (trees and rocks), and everything that moves. Props,
-// debris and ragdolls will all live on the moving layer. The split between the
-// two static layers is what lets the bike's feeler query ask for trees without
-// also answering with the ground it is already riding.
+// Four collision groups: the (static) ridable ground, the scenery the bike is
+// meant to bounce off (trees and rocks), everything that moves, and the ragdoll
+// pieces of a single crash. The split between the two static layers is what
+// lets the bike's feeler query ask for trees without also answering with the
+// ground it is already riding. The ragdoll layer is separate so the wreck and
+// the thrown rider - shaped to overlap at the saddle the instant they are
+// created - do not shove each other apart; they still land on the ground and
+// hit the trees.
 constexpr ObjectLayer kNonMoving = 0;
 constexpr ObjectLayer kMoving = 1;
 constexpr ObjectLayer kObstacle = 2;
-constexpr ObjectLayer kNumObjectLayers = 3;
+constexpr ObjectLayer kRagdoll = 3;
+constexpr ObjectLayer kNumObjectLayers = 4;
 constexpr uint kNumBroadPhaseLayers = 2;
 
 // Jolt's factory and type registry are process-wide, so reference count them in
@@ -78,9 +82,15 @@ struct FilterTables {
     broadPhase.MapObjectToBroadPhaseLayer(kNonMoving, BroadPhaseLayer(0));
     broadPhase.MapObjectToBroadPhaseLayer(kObstacle, BroadPhaseLayer(0));
     broadPhase.MapObjectToBroadPhaseLayer(kMoving, BroadPhaseLayer(1));
+    broadPhase.MapObjectToBroadPhaseLayer(kRagdoll, BroadPhaseLayer(1));
     pairs.EnableCollision(kMoving, kMoving);
     pairs.EnableCollision(kMoving, kNonMoving);
     pairs.EnableCollision(kMoving, kObstacle);
+    // The wreck and the rider land on the dirt and hit the scenery, but never
+    // collide with each other: they are created already overlapping at the
+    // saddle, and letting them push would fling the pair apart on frame one.
+    pairs.EnableCollision(kRagdoll, kNonMoving);
+    pairs.EnableCollision(kRagdoll, kObstacle);
   }
 };
 
@@ -110,6 +120,8 @@ struct World::Impl {
   BodyInterface* bodyInterface = nullptr;
   BodyID lastBody;
   std::vector<BodyID> obstacles;  // every scenery mesh installed so far
+  std::vector<BodyID> grounds;    // ridable-ground meshes, for the ragdoll to land on
+  std::vector<BodyID> dynamics;   // ragdoll wrecks/bodies, addressed by handle
   float accumulator = 0.0f;
 
   Impl() {
@@ -189,7 +201,11 @@ int World::addStaticMesh(const std::vector<float>& positions,
   settings.mFriction = 1.0f;
   settings.mRestitution = 0.0f;
   const BodyID body = impl_->bodyInterface->CreateAndAddBody(settings, EActivation::DontActivate);
-  if (obstacle) impl_->obstacles.push_back(body);
+  if (obstacle) {
+    impl_->obstacles.push_back(body);
+  } else {
+    impl_->grounds.push_back(body);
+  }
   impl_->lastBody = body;
   return static_cast<int>(body.GetIndex());
 }
@@ -200,6 +216,58 @@ void World::clearObstacles() {
     impl_->bodyInterface->DestroyBody(id);
   }
   impl_->obstacles.clear();
+}
+
+void World::clearGround() {
+  for (const BodyID& id : impl_->grounds) {
+    impl_->bodyInterface->RemoveBody(id);
+    impl_->bodyInterface->DestroyBody(id);
+  }
+  impl_->grounds.clear();
+}
+
+int World::addDynamicBox(const glm::vec3& position, const glm::quat& rotation,
+                         const glm::vec3& halfExtent, const glm::vec3& velocity,
+                         const glm::vec3& angularVelocity) {
+  BoxShapeSettings shapeSettings(Vec3(halfExtent.x, halfExtent.y, halfExtent.z));
+  shapeSettings.SetEmbedded();
+  ShapeSettings::ShapeResult result = shapeSettings.Create();
+  if (result.HasError()) return -1;
+
+  BodyCreationSettings settings(
+      result.Get(), RVec3(position.x, position.y, position.z),
+      Quat(rotation.x, rotation.y, rotation.z, rotation.w), EMotionType::Dynamic,
+      kRagdoll);
+  settings.mFriction = 0.7f;
+  settings.mRestitution = 0.12f;
+  settings.mLinearVelocity = Vec3(velocity.x, velocity.y, velocity.z);
+  settings.mAngularVelocity = Vec3(angularVelocity.x, angularVelocity.y, angularVelocity.z);
+  const BodyID body = impl_->bodyInterface->CreateAndAddBody(settings, EActivation::Activate);
+  impl_->dynamics.push_back(body);
+  return static_cast<int>(impl_->dynamics.size()) - 1;
+}
+
+bool World::bodyTransform(int handle, glm::vec3& outPosition, glm::quat& outRotation) const {
+  if (handle < 0 || handle >= static_cast<int>(impl_->dynamics.size())) return false;
+  const BodyID id = impl_->dynamics[static_cast<size_t>(handle)];
+  if (id.IsInvalid()) return false;
+
+  const RVec3 p = impl_->bodyInterface->GetCenterOfMassPosition(id);
+  const Quat r = impl_->bodyInterface->GetRotation(id);
+  outPosition = glm::vec3(static_cast<float>(p.GetX()), static_cast<float>(p.GetY()),
+                          static_cast<float>(p.GetZ()));
+  outRotation = glm::quat(static_cast<float>(r.GetW()), static_cast<float>(r.GetX()),
+                          static_cast<float>(r.GetY()), static_cast<float>(r.GetZ()));
+  return true;
+}
+
+void World::clearDynamics() {
+  for (const BodyID& id : impl_->dynamics) {
+    if (id.IsInvalid()) continue;
+    impl_->bodyInterface->RemoveBody(id);
+    impl_->bodyInterface->DestroyBody(id);
+  }
+  impl_->dynamics.clear();
 }
 
 SphereCast World::castSphere(const glm::vec3& centre, float radius,
