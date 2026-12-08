@@ -17,6 +17,7 @@
 #include "core/math_utils.hpp"
 #include "core/tuning.hpp"
 #include "input/input.hpp"
+#include "physics/physics_world.hpp"
 #include "render/gl_core.hpp"
 #include "render/hud.hpp"
 #include "render/mesh.hpp"
@@ -1173,6 +1174,17 @@ int runSelfTest() {
     }
 
     terrain::setMap(terrain::MapId::kHill);  // leave the world as it was found
+  }
+
+  // --- Physics world (Jolt) ------------------------------------------------
+  {
+    physics::World world;
+    world.addBox(0.0f, 10.0f, 0.0f, 0.5f);
+    for (int i = 0; i < 120; ++i) world.step(sim::kFixedDt);  // 1 s of free fall
+    // Free fall for 1 s is 0.5 * 9.81 = 4.9 m, so the box should sit near 5.1 m.
+    const float y = world.boxY();
+    report("the physics world steps a falling body under gravity",
+           y < 6.0f && y > 4.0f, "box at y = " + number(y) + " m");
   }
 
   std::printf("%s (%d failure%s)\n", failures == 0 ? "PASSED" : "FAILED", failures,

@@ -39,6 +39,29 @@ FetchContent_Declare(glm
 )
 FetchContent_MakeAvailable(glfw glm)
 
+# Jolt Physics - the world solver (rigid bodies, contacts, joints, ragdolls).
+# The game keeps owning the bike's feel itself; Jolt will own everything else
+# (terrain colliders, props, debris, collision). Only the library is built: its
+# samples, tests and viewer are all turned off.
+set(TARGET_UNIT_TESTS OFF CACHE BOOL "" FORCE)
+set(TARGET_HELLO_WORLD OFF CACHE BOOL "" FORCE)
+set(TARGET_SAMPLES OFF CACHE BOOL "" FORCE)
+set(TARGET_VIEWER OFF CACHE BOOL "" FORCE)
+set(TARGET_PERFORMANCE_TEST OFF CACHE BOOL "" FORCE)
+set(ENABLE_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
+set(ENABLE_WARNINGS_AS_ERRORS OFF CACHE BOOL "" FORCE)
+set(INTERPROCEDURAL_OPTIMIZATION OFF CACHE BOOL "" FORCE)
+# Jolt v5.7 keeps its CMake entry point in Build/ rather than the repo root, so
+# the subdirectory has to be spelled out or nothing gets added (and linking
+# `Jolt` would silently become a bare library name).
+FetchContent_Declare(jolt
+  GIT_REPOSITORY https://github.com/jrouwe/JoltPhysics.git
+  GIT_TAG v5.7.0
+  GIT_SHALLOW TRUE
+  SOURCE_SUBDIR Build
+)
+FetchContent_MakeAvailable(jolt)
+
 # ---------------------------------------------------------------------------
 # Baked park data, compiled into the binary
 # ---------------------------------------------------------------------------
@@ -116,6 +139,7 @@ set(TRAILS_SOURCES
   src/world/environment.cpp
   src/bike/bike_model.cpp
   src/bike/bike.cpp
+  src/physics/physics_world.cpp
   src/camera/chase_camera.cpp
   src/input/input.cpp
   src/audio/audio.cpp
@@ -141,7 +165,7 @@ foreach(target Trails TrailsSelfTest)
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniaudio"
   )
-  target_link_libraries(${target} PRIVATE glfw glm::glm opengl32)
+  target_link_libraries(${target} PRIVATE glfw glm::glm opengl32 Jolt)
 
   if(MSVC)
     target_compile_options(${target} PRIVATE /W4 /permissive- /MP /utf-8 /EHsc)
