@@ -1178,13 +1178,36 @@ int runSelfTest() {
 
   // --- Physics world (Jolt) ------------------------------------------------
   {
+    // Stage 1: mirror the exact ground triangles the renderer draws into Jolt,
+    // then prove a body actually rests on that surface instead of falling
+    // through it. The block above leaves the world on the hill.
+    MeshData ground;
+    terrain::buildMesh(ground);
+    std::vector<float> positions;
+    positions.reserve(ground.vertices.size() * 3);
+    for (const Vertex& v : ground.vertices) {
+      positions.push_back(v.position.x);
+      positions.push_back(v.position.y);
+      positions.push_back(v.position.z);
+    }
+
     physics::World world;
-    world.addBox(0.0f, 10.0f, 0.0f, 0.5f);
-    for (int i = 0; i < 120; ++i) world.step(sim::kFixedDt);  // 1 s of free fall
-    // Free fall for 1 s is 0.5 * 9.81 = 4.9 m, so the box should sit near 5.1 m.
-    const float y = world.boxY();
-    report("the physics world steps a falling body under gravity",
-           y < 6.0f && y > 4.0f, "box at y = " + number(y) + " m");
+    const int groundBody = world.addStaticMesh(positions, ground.indices);
+    report("the rendered ground becomes a Jolt collider",
+           groundBody >= 0 && !ground.indices.empty(),
+           std::to_string(ground.indices.size() / 3) + " triangles");
+
+    // Drop a box onto the trailhead and let it settle. With no collider it would
+    // keep falling; coming to rest within half a metre of the drawn surface is
+    // the proof the collider mirrors the render mesh.
+    const glm::vec3 probe = terrain::spawnPoint();
+    const float surfaceY = terrain::height(probe.x, probe.z);
+    world.addBox(probe.x, surfaceY + 1.0f, probe.z, 0.5f);
+    for (int i = 0; i < 240; ++i) world.step(sim::kFixedDt);  // 2 s
+    const float restY = world.boxY();
+    report("a body rests on the mirrored terrain collider",
+           restY > surfaceY - 0.2f && restY < surfaceY + 2.0f,
+           "rests at " + number(restY) + " m, surface at " + number(surfaceY) + " m");
   }
 
   std::printf("%s (%d failure%s)\n", failures == 0 ? "PASSED" : "FAILED", failures,

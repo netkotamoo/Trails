@@ -15,6 +15,9 @@
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Body/BodyInterface.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/MeshShape.h>
+#include <Jolt/Geometry/IndexedTriangle.h>
+#include <Jolt/Math/Float3.h>
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayer.h>
 #include <Jolt/Physics/Collision/ObjectLayer.h>
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayerInterfaceTable.h>
@@ -136,6 +139,38 @@ int World::addBox(float x, float y, float z, float halfExtent) {
 float World::boxY() const {
   if (impl_->lastBody.IsInvalid()) return 0.0f;
   return static_cast<float>(impl_->bodyInterface->GetCenterOfMassPosition(impl_->lastBody).GetY());
+}
+
+int World::addStaticMesh(const std::vector<float>& positions,
+                         const std::vector<uint32_t>& indices) {
+  if (positions.size() < 9 || indices.size() < 3) return -1;
+
+  // Jolt stores collider geometry in Float3/IndexedTriangle, which are plain
+  // 4-byte scalar records rather than glm types, so the mesh is repacked here.
+  JPH::VertexList vertices;
+  vertices.reserve(positions.size() / 3);
+  for (size_t i = 0; i + 2 < positions.size(); i += 3)
+    vertices.emplace_back(positions[i], positions[i + 1], positions[i + 2]);
+
+  JPH::IndexedTriangleList triangles;
+  triangles.reserve(indices.size() / 3);
+  for (size_t i = 0; i + 2 < indices.size(); i += 3)
+    triangles.emplace_back(indices[i], indices[i + 1], indices[i + 2], 0);
+
+  MeshShapeSettings shapeSettings(vertices, triangles);
+  shapeSettings.SetEmbedded();
+  ShapeSettings::ShapeResult result = shapeSettings.Create();
+  if (result.HasError()) return -1;
+
+  // The mesh is already in world space, so the body sits at the origin with no
+  // rotation and never moves: a static collider on the non-moving layer.
+  BodyCreationSettings settings(result.Get(), RVec3::sZero(), Quat::sIdentity(),
+                                EMotionType::Static, kNonMoving);
+  settings.mFriction = 1.0f;
+  settings.mRestitution = 0.0f;
+  impl_->lastBody =
+      impl_->bodyInterface->CreateAndAddBody(settings, EActivation::DontActivate);
+  return static_cast<int>(impl_->lastBody.GetIndex());
 }
 
 }  // namespace trails::physics

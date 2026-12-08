@@ -1,5 +1,7 @@
 #pragma once
+#include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace trails::physics {
 
@@ -24,6 +26,12 @@ class World {
 
   /** Height of the centre of mass of the most recently added box, in metres. */
   float boxY() const;
+
+  /** Add a static triangle mesh - the ground, scenery, props. `positions` is xyz
+   *  triplets and `indices` are three per triangle. Returns a body index, or -1
+   *  if the mesh was empty or the shape could not be built. */
+  int addStaticMesh(const std::vector<float>& positions,
+                    const std::vector<uint32_t>& indices);
 
  private:
   struct Impl;
