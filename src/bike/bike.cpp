@@ -718,11 +718,17 @@ void Bike::step(const BikeInput& input, float dt) {
   }
   if (preloadHeld_ && !input.preload) {
     if (!airborne_ && preloadCharge_ >= bike::kMinJumpCharge) {
-      // Straight up, in world space. A hop is a pop, not a push: it must leave
-      // the ground speed exactly as it found it. Popping along the ground
-      // normal used to shove the bike down the fall line - a slope's normal
+      // Straight up, in world space. A hop is a pop, not a push: popping along
+      // the ground normal shoved the bike down the fall line - a slope's normal
       // leans downhill - so every hop on a descent handed out free km/h.
       velocity_ += kWorldUp * (bike::kJumpSpeed * preloadCharge_);
+      // A little forward reach, but only from a crawl. This is added speed, so
+      // it is the one part of a hop the speedo is allowed to feel, and the fade
+      // takes it to zero by the time the bike is actually rolling - at pace the
+      // bike already carries the reach, and adding it there just spikes the
+      // speedo every hop.
+      const float reach = clamp01(1.0f - std::abs(vF) / bike::kJumpForwardFadeSpeed);
+      velocity_ += groundFwd * (bike::kJumpForward * preloadCharge_ * reach);
     }
     preloadCharge_ = 0.0f;
   }

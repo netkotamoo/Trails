@@ -146,8 +146,9 @@ inline constexpr float kMinSteerRate  = 0.85f;   // rad/s at top speed
  *  is the arcade allowance: 0 makes the bars dead at a standstill, 1 gives full
  *  low-speed authority. Rolling authority takes back over as the bike moves, so
  *  at pace the ordinary speed-gated steering rules. Ground only - in the air the
- *  spin axis owns yaw. */
-inline constexpr float kStandstillSteer = 0.45f;
+ *  spin axis owns yaw. Kept low: a parked bike should only just creep round, not
+ *  spin on a sixpence. */
+inline constexpr float kStandstillSteer = 0.18f;
 inline constexpr float kLeanMax       = 0.72f;   // rad, full lean-in
 inline constexpr float kMaxSpeed      = 25.0f;   // m/s (90 km/h), soft cap on the terrain
 inline constexpr float kSpinAuthority = 6.0f;    // rad/s^2 in the air
@@ -214,9 +215,11 @@ inline constexpr float kPreloadAccel     = 9.0f;    // m/s^2 pushed into the gro
 inline constexpr float kPreloadChargeTime = 0.30f;  // s to a full charge
 inline constexpr float kJumpSpeed        = 4.7f;    // m/s of pop at full charge
 /** Forward push along the ground on release, in m/s at full charge. This is a
- *  bunny hop, not a pogo: it extends how far a jump carries without asking for
- *  a taller pop, so gaps are cleared with reach rather than raw height. */
-inline constexpr float kJumpForward      = 2.4f;    // m/s of forward push
+ *  bunny hop, not a pogo: it stretches how far a slow-roll hop carries without
+ *  asking for a taller pop. Kept small on purpose - the push is added speed, so
+ *  every km/h here is a km/h the speedo gains off a hop. A little reach at a
+ *  crawl, and the fade below kills it entirely once the bike is rolling. */
+inline constexpr float kJumpForward      = 1.0f;    // m/s of forward push
 /** Forward speed at which the hop's forward push has faded to nothing, in m/s.
  *  The push is reach, not thrust: it exists to stretch a gap from a slow roll.
  *  At pace the bike already carries that reach, so adding it there only spiked
