@@ -215,6 +215,7 @@ class Bike {
   float yaw_ = 0.0f;
   float yawRate_ = 0.0f;
   float steerAngle_ = 0.0f;
+  float steerSmooth_ = 0.0f;  // the input wound on over a moment, not a hard key
   float roll_ = 0.0f;         // current lean, radians (+ = leaning right)
   float pitchOffset_ = 0.0f;  // springy fore/aft attitude, radians (+ = nose down)
   float pitchOffsetRate_ = 0.0f;

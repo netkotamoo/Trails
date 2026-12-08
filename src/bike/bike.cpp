@@ -73,6 +73,7 @@ void Bike::placeAt(const glm::vec3& position, float yaw) {
   yaw_ = yaw;
   yawRate_ = 0.0f;
   steerAngle_ = 0.0f;
+  steerSmooth_ = 0.0f;
   roll_ = 0.0f;
   pitchOffset_ = 0.0f;
   pitchOffsetRate_ = 0.0f;
@@ -719,14 +720,24 @@ void Bike::step(const BikeInput& input, float dt) {
 
   // --- 5. Steering ---------------------------------------------------------
   {
+    // A bike steers by pointing its front wheel, and a wheel that is not rolling
+    // cannot point anything anywhere - a parked bike just falls over. So steering
+    // authority fades in with ground speed: dead while stopped, full by a walking
+    // pace. This is what stops the bike pirouetting on the spot.
+    const float speedAuthority = smoothstep(0.0f, 3.0f, std::abs(vF));
+    // The key is on or off, but real bars wind on over a moment, so the input is
+    // slewed: a flick gives a gentle nudge rather than an instant full-lock smack.
+    steerSmooth_ = damp(steerSmooth_, steerInput, 6.0f, dt);
+
     const float speedNorm = clamp01(std::abs(vF) / bike::kMaxSpeed);
     const float maxRate = lerp(bike::kMaxSteerRate, bike::kMinSteerRate, speedNorm);
     const float airborneScale = airborne_ ? 0.45f : 1.0f;
     // Heading is (sin yaw, 0, cos yaw): steering right means yaw decreases.
-    const float targetYawRate = -steerInput * maxRate * airborneScale;
+    const float targetYawRate =
+        -steerSmooth_ * maxRate * airborneScale * speedAuthority;
     yawRate_ = damp(yawRate_, targetYawRate, 9.0f, dt);
     yaw_ += yawRate_ * dt;
-    steerAngle_ = damp(steerAngle_, -steerInput * 0.42f, 10.0f, dt);
+    steerAngle_ = damp(steerAngle_, -steerSmooth_ * 0.42f, 10.0f, dt);
   }
 
   // --- 6. Lean -------------------------------------------------------------
@@ -734,7 +745,7 @@ void Bike::step(const BikeInput& input, float dt) {
     // Positive roll tips the bike toward the rider's right (see updateOrientation),
     // which is the way a right-hand turn leans, so steer and lean share a sign.
     const float speedNorm = clamp01(std::abs(vF) / 14.0f);
-    const float leanTarget = airborne_ ? 0.0f : steerInput * bike::kLeanMax * speedNorm;
+    const float leanTarget = airborne_ ? 0.0f : steerSmooth_ * bike::kLeanMax * speedNorm;
     roll_ = damp(roll_, leanTarget, airborne_ ? 3.0f : 6.5f, dt);
   }
 

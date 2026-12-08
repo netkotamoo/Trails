@@ -161,10 +161,20 @@ void buildBikeWheelMesh(MeshData& out) {
 
 glm::mat4 bikeFrameMatrix(const Bike& bike) {
   // The model is rendered smaller than its physics size so the trails read as
-  // wider. Scale is applied around the chassis origin (the centre of mass).
+  // wider. The shrink is anchored at the tyre contact patch - the point directly
+  // below the chassis origin that sits on the ground - not at the centre of
+  // mass. Scaling about the centre of mass lifted the wheels with it and left
+  // the bike hovering a hand's width off the dirt; scaling about the contact
+  // keeps the tyres planted however small the model is drawn.
+  const float anchor = Bike::restHeightAboveGround();
+  const glm::mat4 toGround =
+      glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -anchor, 0.0f));
+  const glm::mat4 backUp =
+      glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, anchor, 0.0f));
   return glm::translate(glm::mat4(1.0f), bike.position()) *
          glm::mat4_cast(bike.orientation()) *
-         glm::scale(glm::mat4(1.0f), glm::vec3(bike::kModelScale));
+         toGround * glm::scale(glm::mat4(1.0f), glm::vec3(bike::kModelScale)) *
+         backUp;
 }
 
 glm::mat4 bikeRiderMatrix(const Bike& bike) {
