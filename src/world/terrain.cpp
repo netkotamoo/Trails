@@ -1,5 +1,6 @@
 #include "world/terrain.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -107,6 +108,18 @@ float rawHeight(float x, float z) {
 // run - swapping maps is then free.
 // ---------------------------------------------------------------------------
 
+struct RideableTri {
+  glm::vec3 a{0.0f};
+  glm::vec3 b{0.0f};
+  glm::vec3 c{0.0f};
+  glm::vec3 normal{0.0f, 1.0f, 0.0f};
+  float minX = 0.0f;
+  float maxX = 0.0f;
+  float minZ = 0.0f;
+  float maxZ = 0.0f;
+  float invArea = 0.0f;
+};
+
 struct BakedMap {
   bool attempted = false;  // a failed decode is not retried on every query
   bool loaded = false;
@@ -121,13 +134,16 @@ struct BakedMap {
   float spawnYaw = 0.0f;
   float minHeight = 0.0f;
   float maxHeight = 0.0f;
-  // TSL1 quantises scenery with a fixed scale; TSL2 carries the scale it was
-  // built with, because the alpine park is far too wide for the fixed one.
+  // TSL1 quantises scenery with a fixed scale; TSL2/TSL3 carry the scale they
+  // were built with, because the alpine park is far too wide for the fixed one.
   float decorationScale = mapfmt::kDecorationScale;
-  std::vector<float> heights;                     // gridX * gridZ, metres
+  std::vector<float> heights;                     // gridX * gridZ, metres (pure sculpted terrain)
   std::vector<unsigned char> colors;              // gridX * gridZ * 3, sRGB
-  std::vector<mapfmt::DecorationVertex> scenery;  // three vertices per triangle
-  std::vector<mapfmt::RouteStop> route;           // TSL2 only: cairns then finish
+  std::vector<mapfmt::DecorationVertex> scenery;  // solid obstacle props (3 verts/tri)
+  std::vector<mapfmt::DecorationVertex> rideable; // TSL3: rideable bridges/ramps/decks
+  std::vector<mapfmt::DecorationVertex> visual;   // TSL3: pass-through visual markers
+  std::vector<RideableTri> rideableTris;          // up-facing rideable deck triangles
+  std::vector<mapfmt::RouteStop> route;           // TSL2/TSL3: cairns then finish
 };
 
 // The baked file is little-endian, which is what every platform this ships on
@@ -176,12 +192,17 @@ BakedMap decodeBaked(const mapblob::Blob& blob) {
   }
   if (written < sizeof(mapfmt::Header)) return out;
 
+  const bool thirdFormat =
+      std::memcmp(bytes.data(), mapfmt::kMagic3, sizeof(mapfmt::kMagic3)) == 0;
   const bool secondFormat =
-      std::memcmp(bytes.data(), mapfmt::kMagic2, sizeof(mapfmt::kMagic2)) == 0;
+      thirdFormat || std::memcmp(bytes.data(), mapfmt::kMagic2, sizeof(mapfmt::kMagic2)) == 0;
   if (!secondFormat && std::memcmp(bytes.data(), mapfmt::kMagic, sizeof(mapfmt::kMagic)) != 0) {
     return out;
   }
-  if (bytes.size() < (secondFormat ? sizeof(mapfmt::Header2) : sizeof(mapfmt::Header))) return out;
+  const size_t headerSize = thirdFormat    ? sizeof(mapfmt::Header3)
+                            : secondFormat ? sizeof(mapfmt::Header2)
+                                           : sizeof(mapfmt::Header);
+  if (bytes.size() < headerSize) return out;
 
   const unsigned char* p = bytes.data() + 4;
   out.gridX = static_cast<int>(readU32(p)); p += 4;
@@ -195,16 +216,22 @@ BakedMap decodeBaked(const mapblob::Blob& blob) {
   out.spawnYaw = readF32(p); p += 4;
   const uint32_t sceneryVertices = readU32(p); p += 4;
 
-  // TSL2's extra fields: the vertical field the heights were stored against, the
-  // scale the scenery was quantised with, and how many route stops follow.
+  // TSL2/TSL3 extra fields: vertical field, decoration scale, route stops, and
+  // (TSL3) separate rideable-structure and pass-through visual prop buckets.
   float heightOrigin = 0.0f;
   float heightStep = 1.0f / mapfmt::kHeightScale;
   uint32_t routeStops = 0;
+  uint32_t rideableVertices = 0;
+  uint32_t visualVertices = 0;
   if (secondFormat) {
     heightOrigin = readF32(p); p += 4;
     heightStep = readF32(p); p += 4;
     out.decorationScale = readF32(p); p += 4;
     routeStops = readU32(p); p += 4;
+  }
+  if (thirdFormat) {
+    rideableVertices = readU32(p); p += 4;
+    visualVertices = readU32(p); p += 4;
   }
 
   if (out.gridX < 2 || out.gridZ < 2 || out.stepX <= 0.0f || out.stepZ <= 0.0f) {
@@ -213,10 +240,12 @@ BakedMap decodeBaked(const mapblob::Blob& blob) {
   if (heightStep <= 0.0f || out.decorationScale <= 0.0f) return out;
 
   const size_t cells = static_cast<size_t>(out.gridX) * static_cast<size_t>(out.gridZ);
-  const size_t needed = (secondFormat ? sizeof(mapfmt::Header2) : sizeof(mapfmt::Header)) +
-                        cells * 2 + cells * 3 +
-                        static_cast<size_t>(routeStops) * sizeof(mapfmt::RouteStop) +
-                        static_cast<size_t>(sceneryVertices) * sizeof(mapfmt::DecorationVertex);
+  const size_t needed =
+      headerSize + cells * 2 + cells * 3 +
+      static_cast<size_t>(routeStops) * sizeof(mapfmt::RouteStop) +
+      (static_cast<size_t>(sceneryVertices) + static_cast<size_t>(rideableVertices) +
+       static_cast<size_t>(visualVertices)) *
+          sizeof(mapfmt::DecorationVertex);
   if (bytes.size() < needed) return out;
 
   out.heights.resize(cells);
@@ -245,6 +274,56 @@ BakedMap decodeBaked(const mapblob::Blob& blob) {
   if (sceneryVertices > 0) {
     std::memcpy(out.scenery.data(), p,
                 static_cast<size_t>(sceneryVertices) * sizeof(mapfmt::DecorationVertex));
+    p += static_cast<size_t>(sceneryVertices) * sizeof(mapfmt::DecorationVertex);
+  }
+
+  out.rideable.resize(rideableVertices);
+  if (rideableVertices > 0) {
+    std::memcpy(out.rideable.data(), p,
+                static_cast<size_t>(rideableVertices) * sizeof(mapfmt::DecorationVertex));
+    p += static_cast<size_t>(rideableVertices) * sizeof(mapfmt::DecorationVertex);
+  }
+
+  out.visual.resize(visualVertices);
+  if (visualVertices > 0) {
+    std::memcpy(out.visual.data(), p,
+                static_cast<size_t>(visualVertices) * sizeof(mapfmt::DecorationVertex));
+  }
+
+  // Extract up-facing triangles from rideable structures so terrain::height(),
+  // normal() and raycast() probe exact deck planes without reshaping the hill.
+  if (!out.rideable.empty()) {
+    const float invScale = 1.0f / out.decorationScale;
+    out.rideableTris.reserve(out.rideable.size() / 6);
+    for (size_t t = 0; t + 2 < out.rideable.size(); t += 3) {
+      const auto decodePos = [&](const mapfmt::DecorationVertex& v) {
+        return glm::vec3(static_cast<float>(v.x) * invScale,
+                         static_cast<float>(v.y) * invScale,
+                         static_cast<float>(v.z) * invScale);
+      };
+      const glm::vec3 a = decodePos(out.rideable[t + 0]);
+      const glm::vec3 b = decodePos(out.rideable[t + 1]);
+      const glm::vec3 c = decodePos(out.rideable[t + 2]);
+      const glm::vec3 rawN = glm::cross(b - a, c - a);
+      const float len = glm::length(rawN);
+      if (len < 1e-6f) continue;
+      const glm::vec3 n = rawN / len;
+      if (n.y <= 0.35f) continue;  // skip sides and undersides
+      const float area = (b.x - a.x) * (c.z - a.z) - (c.x - a.x) * (b.z - a.z);
+      if (std::abs(area) < 1e-5f) continue;
+
+      RideableTri tri;
+      tri.a = a;
+      tri.b = b;
+      tri.c = c;
+      tri.normal = n;
+      tri.minX = std::min(a.x, std::min(b.x, c.x)) - 0.02f;
+      tri.maxX = std::max(a.x, std::max(b.x, c.x)) + 0.02f;
+      tri.minZ = std::min(a.z, std::min(b.z, c.z)) - 0.02f;
+      tri.maxZ = std::max(a.z, std::max(b.z, c.z)) + 0.02f;
+      tri.invArea = 1.0f / area;
+      out.rideableTris.push_back(tri);
+    }
   }
 
   out.loaded = true;
@@ -303,6 +382,31 @@ float sampleBaked(const BakedMap& map, float x, float z) {
   const float h01 = map.heights[row1 + ix];
   const float h11 = map.heights[row1 + ix1];
   return lerp(lerp(h00, h10, tx), lerp(h01, h11, tx), tz);
+}
+
+/**
+ * Probes the map's rideable structure decks (bridges, ramps, platforms) at
+ * (x, z). When multiple triangles overlap in XZ, the highest one wins so each
+ * XZ cell has strictly one rideable surface.
+ */
+bool sampleRideable(const BakedMap& map, float x, float z, float& outY, glm::vec3& outNormal) {
+  if (map.rideableTris.empty()) return false;
+  bool hit = false;
+  for (const RideableTri& t : map.rideableTris) {
+    if (x < t.minX || x > t.maxX || z < t.minZ || z > t.maxZ) continue;
+    const float wA = ((t.b.x - x) * (t.c.z - z) - (t.c.x - x) * (t.b.z - z)) * t.invArea;
+    const float wB = ((t.c.x - x) * (t.a.z - z) - (t.a.x - x) * (t.c.z - z)) * t.invArea;
+    const float wC = 1.0f - wA - wB;
+    constexpr float kSlack = 1e-3f;
+    if (wA < -kSlack || wB < -kSlack || wC < -kSlack) continue;
+    const float y = wA * t.a.y + wB * t.b.y + wC * t.c.y;
+    if (!hit || y > outY) {
+      hit = true;
+      outY = y;
+      outNormal = t.normal;
+    }
+  }
+  return hit;
 }
 
 /** The map's colours are authored sRGB, as every other colour in the project is. */
@@ -369,38 +473,57 @@ void buildBakedMesh(const BakedMap& map, MeshData& out) {
   }
 }
 
-/** The scenery arrives as a triangle soup, so its indices are just 0, 1, 2, ... */
-void buildBakedDecoration(const BakedMap& map, MeshData& out) {
-  out.clear();
-  if (!map.loaded) return;
-
-  const float scale = 1.0f / map.decorationScale;
-  const size_t count = map.scenery.size();
-  out.vertices.resize(count);
-  out.indices.reserve(count);
+/** Appends a flat-shaded triangle soup bucket into `out`. */
+void appendSoup(const std::vector<mapfmt::DecorationVertex>& soup, float scale, MeshData& out) {
+  const size_t base = out.vertices.size();
+  const size_t count = soup.size();
+  out.vertices.resize(base + count);
+  out.indices.reserve(out.indices.size() + count);
   for (size_t i = 0; i < count; ++i) {
-    const mapfmt::DecorationVertex& v = map.scenery[i];
-    out.vertices[i] = {glm::vec3(static_cast<float>(v.x) * scale,
-                                 static_cast<float>(v.y) * scale,
-                                 static_cast<float>(v.z) * scale),
-                       glm::vec3(0.0f, 1.0f, 0.0f),
-                       linearColor(&v.r)};
-    out.indices.push_back(static_cast<uint32_t>(i));
+    const mapfmt::DecorationVertex& v = soup[i];
+    out.vertices[base + i] = {glm::vec3(static_cast<float>(v.x) * scale,
+                                        static_cast<float>(v.y) * scale,
+                                        static_cast<float>(v.z) * scale),
+                              glm::vec3(0.0f, 1.0f, 0.0f),
+                              linearColor(&v.r)};
+    out.indices.push_back(static_cast<uint32_t>(base + i));
   }
 
-  // One face normal per triangle, three vertices at a time: the props are flat
-  // shaded exactly as before, just from a stored normal rather than a derivative.
   for (size_t t = 0; t + 2 < count; t += 3) {
-    const glm::vec3& a = out.vertices[t].position;
-    const glm::vec3& b = out.vertices[t + 1].position;
-    const glm::vec3& c = out.vertices[t + 2].position;
+    const glm::vec3& a = out.vertices[base + t].position;
+    const glm::vec3& b = out.vertices[base + t + 1].position;
+    const glm::vec3& c = out.vertices[base + t + 2].position;
     glm::vec3 n = glm::cross(b - a, c - a);
     const float len = glm::length(n);
     n = len > 1e-9f ? n / len : glm::vec3(0.0f, 1.0f, 0.0f);
-    out.vertices[t].normal = n;
-    out.vertices[t + 1].normal = n;
-    out.vertices[t + 2].normal = n;
+    out.vertices[base + t].normal = n;
+    out.vertices[base + t + 1].normal = n;
+    out.vertices[base + t + 2].normal = n;
   }
+}
+
+void buildBakedDecoration(const BakedMap& map, MeshData& out) {
+  out.clear();
+  if (!map.loaded) return;
+  const float scale = 1.0f / map.decorationScale;
+  const size_t total = map.scenery.size() + map.rideable.size() + map.visual.size();
+  out.vertices.reserve(total);
+  out.indices.reserve(total);
+  appendSoup(map.scenery, scale, out);
+  appendSoup(map.rideable, scale, out);
+  appendSoup(map.visual, scale, out);
+}
+
+void buildBakedObstacles(const BakedMap& map, MeshData& out) {
+  out.clear();
+  if (!map.loaded) return;
+  appendSoup(map.scenery, 1.0f / map.decorationScale, out);
+}
+
+void buildBakedRideable(const BakedMap& map, MeshData& out) {
+  out.clear();
+  if (!map.loaded) return;
+  appendSoup(map.rideable, 1.0f / map.decorationScale, out);
 }
 
 // ---------------------------------------------------------------------------
@@ -580,7 +703,14 @@ float spawnYaw() {
 }
 
 float height(float x, float z) {
-  if (g_map != MapId::kHill) return sampleBaked(baked(g_map), x, z);
+  if (g_map != MapId::kHill) {
+    const BakedMap& map = baked(g_map);
+    float h = sampleBaked(map, x, z);
+    float deckY = 0.0f;
+    glm::vec3 deckNormal;
+    if (sampleRideable(map, x, z, deckY, deckNormal) && deckY > h) h = deckY;
+    return h;
+  }
 
   const float t = clamp01((z + park::kLength * 0.5f) / park::kLength);
   const float raw = rawHeight(x, z);
@@ -594,6 +724,20 @@ float height(float x, float z) {
 }
 
 glm::vec3 normal(float x, float z) {
+  if (g_map != MapId::kHill) {
+    const BakedMap& map = baked(g_map);
+    const float groundY = sampleBaked(map, x, z);
+    float deckY = 0.0f;
+    glm::vec3 deckNormal;
+    if (sampleRideable(map, x, z, deckY, deckNormal) && deckY > groundY) {
+      return deckNormal;
+    }
+    const float e = 1.0f;
+    const float dhx = sampleBaked(map, x + e, z) - sampleBaked(map, x - e, z);
+    const float dhz = sampleBaked(map, x, z + e) - sampleBaked(map, x, z - e);
+    return glm::normalize(glm::vec3(-dhx / (2.0f * e), 1.0f, -dhz / (2.0f * e)));
+  }
+
   const float e = 1.0f;
   const float dhx = height(x + e, z) - height(x - e, z);
   const float dhz = height(x, z + e) - height(x, z - e);
@@ -724,6 +868,22 @@ void buildDecoration(MeshData& out) {
     return;
   }
   buildBakedDecoration(baked(g_map), out);
+}
+
+void buildObstacles(MeshData& out) {
+  if (g_map == MapId::kHill) {
+    out.clear();
+    return;
+  }
+  buildBakedObstacles(baked(g_map), out);
+}
+
+void buildRideable(MeshData& out) {
+  if (g_map == MapId::kHill) {
+    out.clear();
+    return;
+  }
+  buildBakedRideable(baked(g_map), out);
 }
 
 const TrackRoute& trackRoute() {

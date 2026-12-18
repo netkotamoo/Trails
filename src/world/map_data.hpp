@@ -30,6 +30,9 @@ inline constexpr char kMagic[4] = {'T', 'S', 'L', '1'};
 /** TSL2 tag: origin/step vertical field, per-file decoration scale, route. */
 inline constexpr char kMagic2[4] = {'T', 'S', 'L', '2'};
 
+/** TSL3 tag: TSL2 plus separate rideable-structure and visual-only prop buckets. */
+inline constexpr char kMagic3[4] = {'T', 'S', 'L', '3'};
+
 /**
  * Vertical resolution of a TSL1 surface: int16 units per metre.
  *
@@ -81,6 +84,35 @@ struct Header2 {
   uint32_t routeStops;         // RouteStop entries: checkpoints then the finish
 };
 
+/**
+ * TSL3 header (68 bytes): extends TSL2 with two extra prop vertex buckets so
+ * authored bridges, decks and ramps stay visually wood/stone and rideable
+ * without deforming the sculpted terrain height field, while pass-through
+ * markers (like trail edge ribbons) stay visual-only instead of blocking the
+ * bike as obstacles.
+ *
+ * Payload order after Header3:
+ *   heights (int16[cells]), colors (uint8[cells * 3]),
+ *   route (RouteStop[routeStops]),
+ *   decoration (DecorationVertex[decorationVertices])  — solid obstacle props,
+ *   rideable   (DecorationVertex[rideableVertices])    — rideable decks/ramps,
+ *   visual     (DecorationVertex[visualVertices])      — visual-only markers.
+ */
+struct Header3 {
+  char magic[4];
+  uint32_t gridX, gridZ;
+  float originX, originZ;
+  float stepX, stepZ;
+  float spawnX, spawnZ, spawnYaw;
+  uint32_t decorationVertices;
+  float heightOrigin;
+  float heightStep;
+  float decorationScale;
+  uint32_t routeStops;
+  uint32_t rideableVertices;
+  uint32_t visualVertices;
+};
+
 struct DecorationVertex {
   int16_t x, y, z;
   uint8_t r, g, b;
@@ -95,6 +127,7 @@ struct RouteStop {
 
 static_assert(sizeof(Header) == 44, "baked map header changed size");
 static_assert(sizeof(Header2) == 60, "baked map header 2 changed size");
+static_assert(sizeof(Header3) == 68, "baked map header 3 changed size");
 static_assert(sizeof(DecorationVertex) == 9, "baked decoration vertex changed size");
 static_assert(sizeof(RouteStop) == 16, "baked route stop changed size");
 

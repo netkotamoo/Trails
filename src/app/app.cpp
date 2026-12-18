@@ -1497,25 +1497,51 @@ int runSelfTest() {
            "stopped at z " + number(stoppedZ) + " m, wall at " + number(wallZ) + " m");
   }
 
-  // --- The alpine trailhead is rideable ------------------------------------
-  // The author sets the start chalet down over the spawn, so the baker lifts its
-  // deck and ramps into the terrain height field. Without that the wheels find
-  // nothing under them while the chassis is stuck fast against the deck, and the
-  // run is over before it begins: the bike reads as embedded at 0 km/h.
+  // --- The alpine trailhead, bridges, ramps and decks are rideable ---------
+  // Authored bridges, ramps and decks live in their own TSL3 bucket: visually
+  // drawn as timber/stone, placed on Jolt's non-moving ground layer and queried
+  // directly by terrain::height()/normal()/raycast() without reshaping the
+  // sculpted terrain heightfield underneath.
   {
     terrain::setMap(terrain::MapId::kAlpine);
-    MeshData deco;
-    terrain::buildDecoration(deco);
-    std::vector<float> positions;
-    positions.reserve(deco.vertices.size() * 3);
-    for (const Vertex& v : deco.vertices) {
-      positions.push_back(v.position.x);
-      positions.push_back(v.position.y);
-      positions.push_back(v.position.z);
-    }
-    physics::World world;
-    world.addStaticMesh(positions, deco.indices, /*obstacle=*/true);
 
+    const auto packPositions = [](const MeshData& mesh) {
+      std::vector<float> pos;
+      pos.reserve(mesh.vertices.size() * 3);
+      for (const Vertex& v : mesh.vertices) {
+        pos.push_back(v.position.x);
+        pos.push_back(v.position.y);
+        pos.push_back(v.position.z);
+      }
+      return pos;
+    };
+
+    MeshData terrainSurface;
+    terrain::buildMesh(terrainSurface);
+    MeshData rideable;
+    terrain::buildRideable(rideable);
+    MeshData obstacles;
+    terrain::buildObstacles(obstacles);
+
+    physics::World world;
+    world.addStaticMesh(packPositions(terrainSurface), terrainSurface.indices, /*obstacle=*/false);
+    world.addStaticMesh(packPositions(rideable), rideable.indices, /*obstacle=*/false);
+    world.addStaticMesh(packPositions(obstacles), obstacles.indices, /*obstacle=*/true);
+
+    // 1. Sculpted terrain stays untouched: the green-bridge gorge is still open
+    //    down at ~183 m while the rideable deck sits ~16 m higher at ~198.7 m.
+    float gorgeMeshY = 1e9f;
+    for (const Vertex& v : terrainSurface.vertices) {
+      if (std::abs(v.position.x - (-163.0f)) < 1.5f && std::abs(v.position.z - 322.0f) < 1.5f) {
+        gorgeMeshY = std::min(gorgeMeshY, v.position.y);
+      }
+    }
+    const float bridgeDeckY = terrain::height(-163.0f, 322.0f);
+    report("alpine bridges do not deform the sculpted gorge terrain underneath",
+           gorgeMeshY < 186.0f && bridgeDeckY > gorgeMeshY + 12.0f,
+           "gorge mesh " + number(gorgeMeshY) + " m, bridge deck " + number(bridgeDeckY) + " m");
+
+    // 2. Trailhead chalet start is clear and rideable.
     const glm::vec3 start = terrain::spawnPoint();
     const glm::vec3 resting(start.x, terrain::height(start.x, start.z) + Bike::restHeightAboveGround(),
                             start.z);
@@ -1525,18 +1551,140 @@ int runSelfTest() {
            probe.hit ? "the chassis overlaps the scenery by " + number(probe.fraction)
                      : "the chassis is clear");
 
-    Bike rider;
-    rider.reset(start, 0.0f);
-    rider.setWorld(&world);
-    BikeInput go;
-    go.throttle = 1.0f;
-    for (int i = 0; i < 600; ++i) rider.step(go, sim::kFixedDt);  // 10 s
+    {
+      Bike rider;
+      rider.reset(start, 0.0f);
+      rider.setWorld(&world);
+      BikeInput go;
+      go.throttle = 1.0f;
+      for (int i = 0; i < 600; ++i) rider.step(go, sim::kFixedDt);
+      const glm::vec3 end = rider.position();
+      report("the alpine start is ground the bike can leave",
+             end.z > start.z + 10.0f && end.z < 400.0f,
+             "5 s of throttle from z " + number(start.z) + " reached z " + number(end.z) +
+                 " at " + number(rider.speed()) + " m/s");
+    }
 
-    const glm::vec3 end = rider.position();
-    report("the alpine start is ground the bike can leave",
-           end.z > start.z + 10.0f && end.z < 400.0f,
-           "10 s of throttle from z " + number(start.z) + " reached z " + number(end.z) +
-               " at " + number(rider.speed()) + " m/s");
+    // 3. Green Covered Timber Bridge (X=-163, Z=290 -> 352) across the gorge.
+    {
+      Bike rider;
+      rider.reset(glm::vec3(-163.0f, 0.0f, 290.0f), 0.0f);
+      rider.setWorld(&world);
+      BikeInput go;
+      go.throttle = 1.0f;
+      float minYOverGorge = 1e9f;
+      bool sawGorgeSpan = false;
+      bool crashed = false;
+      for (int i = 0; i < 720; ++i) {
+        rider.step(go, sim::kFixedDt);
+        if (rider.crashed()) crashed = true;
+        if (rider.position().z >= 306.0f && rider.position().z <= 334.0f) {
+          sawGorgeSpan = true;
+          minYOverGorge = std::min(minYOverGorge, rider.position().y);
+        }
+        if (rider.position().z > 352.0f) break;
+      }
+      report("green covered timber bridge is rideable across the gorge",
+             !crashed && sawGorgeSpan && rider.position().z > 346.0f && minYOverGorge > 192.0f,
+             "reached z " + number(rider.position().z) + " m, minY over gorge " +
+                 number(minYOverGorge) + " m");
+    }
+
+    // 4. Jolt non-moving ground includes the bridge deck so ragdolls land on it.
+    {
+      physics::World bridgeWorld;
+      bridgeWorld.addStaticMesh(packPositions(terrainSurface), terrainSurface.indices, false);
+      bridgeWorld.addStaticMesh(packPositions(rideable), rideable.indices, false);
+      bridgeWorld.addBox(-163.0f, bridgeDeckY + 1.2f, 322.0f, 0.4f);
+      for (int i = 0; i < 240; ++i) bridgeWorld.step(sim::kFixedDt);
+      const float boxRestY = bridgeWorld.boxY();
+      report("ragdoll/dynamic bodies rest on the bridge deck instead of falling into the gorge",
+             boxRestY > bridgeDeckY - 0.2f && boxRestY < bridgeDeckY + 1.5f,
+             "rests at " + number(boxRestY) + " m, deck at " + number(bridgeDeckY) + " m");
+    }
+
+    // 5. Blue Raised Limestone Castle exit deck (Z=296..322).
+    {
+      const float yaw = std::atan2(-53.5f - (-43.0f), 316.5f - 293.0f);
+      Bike rider;
+      rider.reset(glm::vec3(-43.0f, 0.0f, 293.0f), yaw);
+      rider.setWorld(&world);
+      BikeInput go;
+      go.throttle = 1.0f;
+      float yOnDeck = 0.0f;
+      bool sawDeck = false;
+      for (int i = 0; i < 480; ++i) {
+        rider.step(go, sim::kFixedDt);
+        if (rider.position().z >= 310.0f && rider.position().z <= 316.5f) {
+          sawDeck = true;
+          yOnDeck = std::max(yOnDeck, rider.position().y);
+        }
+        if (rider.position().z > 324.0f) break;
+      }
+      report("blue castle exit deck is rideable over the drop",
+             sawDeck && rider.position().z > 318.0f && yOnDeck > 205.0f,
+             "reached z " + number(rider.position().z) + " m, deck y " + number(yOnDeck) + " m");
+    }
+
+    // 6. Blue Connected Whale Tail (Z=602..639).
+    {
+      const float yaw = std::atan2(36.0f - 56.5f, 638.0f - 600.0f);
+      Bike rider;
+      rider.reset(glm::vec3(56.5f, 0.0f, 600.0f), yaw);
+      rider.setWorld(&world);
+      BikeInput go;
+      go.throttle = 1.0f;
+      float peakDeckY = 0.0f;
+      bool sawMid = false;
+      bool crashed = false;
+      for (int i = 0; i < 600; ++i) {
+        rider.step(go, sim::kFixedDt);
+        if (rider.crashed()) crashed = true;
+        if (rider.position().z >= 616.0f && rider.position().z <= 624.0f) {
+          sawMid = true;
+          peakDeckY = std::max(peakDeckY, rider.position().y);
+        }
+        if (rider.position().z > 642.0f) break;
+      }
+      report("blue whale tail is rideable end to end",
+             !crashed && sawMid && rider.position().z > 636.0f && peakDeckY > 92.5f,
+             "reached z " + number(rider.position().z) + " m, peak mid y " + number(peakDeckY) +
+                 " m");
+    }
+
+    // 7. Red Cliff Drop Deck + red takeoff lip (Z=220..241).
+    {
+      const float yaw = std::atan2(197.0f - 209.0f, 240.0f - 219.0f);
+      Bike rider;
+      rider.reset(glm::vec3(209.0f, 0.0f, 219.0f), yaw);
+      rider.setWorld(&world);
+      BikeInput go;
+      go.throttle = 1.0f;
+      float yAtLip = 0.0f;
+      bool sawLip = false;
+      for (int i = 0; i < 480; ++i) {
+        rider.step(go, sim::kFixedDt);
+        if (rider.position().z >= 234.0f && rider.position().z <= 237.5f) {
+          sawLip = true;
+          yAtLip = std::max(yAtLip, rider.position().y);
+        }
+        if (rider.position().z > 246.0f) break;
+      }
+      report("red cliff drop deck and lip launch the rider cleanly",
+             sawLip && rider.position().z > 242.0f && yAtLip > 236.5f,
+             "reached z " + number(rider.position().z) + " m, lip y " + number(yAtLip) + " m");
+    }
+
+    // 8. Painted Trail_Edge_Lines are visual-only and never block the bike.
+    {
+      const physics::SphereCast edgeProbe =
+          world.castSphere(glm::vec3(-36.5f, 305.5f, 40.0f), bike::kChassisRadius,
+                           glm::vec3(0.0f));
+      report("alpine trail edge lines are visual-only and do not block the bike", !edgeProbe.hit,
+             edgeProbe.hit ? "blocked by trail edge line" : "clear");
+    }
+
+    terrain::setMap(terrain::MapId::kHill);
   }
 
   std::printf("%s (%d failure%s)\n", failures == 0 ? "PASSED" : "FAILED", failures,
@@ -1616,42 +1764,45 @@ int runGame(const AppConfig& config) {
 
   const auto loadTerrain = [&](terrain::MapId id) {
     terrain::setMap(id);
+    const auto packPositions = [](const MeshData& mesh) {
+      std::vector<float> pos;
+      pos.reserve(mesh.vertices.size() * 3);
+      for (const Vertex& v : mesh.vertices) {
+        pos.push_back(v.position.x);
+        pos.push_back(v.position.y);
+        pos.push_back(v.position.z);
+      }
+      return pos;
+    };
+
     MeshData data;
     terrain::buildMesh(data);
     const size_t surfaceTriangles = data.indices.size() / 3;
     terrainMesh.upload(data);
-    // The ridable surface goes into Jolt as well, on the non-moving layer. The
-    // bike itself never asks Jolt about the ground - its wheels raycast
-    // terrain::height() - but a crash hands the wreck and the rider to Jolt as
-    // dynamic bodies, and those need something solid to land on.
-    {
-      std::vector<float> positions;
-      positions.reserve(data.vertices.size() * 3);
-      for (const Vertex& v : data.vertices) {
-        positions.push_back(v.position.x);
-        positions.push_back(v.position.y);
-        positions.push_back(v.position.z);
-      }
-      world.clearGround();
-      world.addStaticMesh(positions, data.indices);
+    // The sculpted terrain and any rideable bridge/deck structures go into Jolt
+    // on the non-moving layer so dynamic crash ragdolls land on them cleanly.
+    world.clearGround();
+    world.addStaticMesh(packPositions(data), data.indices, /*obstacle=*/false);
+    data.clear();
+    terrain::buildRideable(data);
+    if (!data.indices.empty()) {
+      world.addStaticMesh(packPositions(data), data.indices, /*obstacle=*/false);
     }
+
     data.clear();
     terrain::buildDecoration(data);
     const size_t sceneryTriangles = data.indices.size() / 3;
     sceneryMesh.upload(data);
-    // The exact triangles just drawn become the collider, so the trees and
-    // rocks the rider can see are the ones they can hit, placed to the metre.
-    {
-      std::vector<float> positions;
-      positions.reserve(data.vertices.size() * 3);
-      for (const Vertex& v : data.vertices) {
-        positions.push_back(v.position.x);
-        positions.push_back(v.position.y);
-        positions.push_back(v.position.z);
-      }
-      world.clearObstacles();
-      world.addStaticMesh(positions, data.indices, /*obstacle=*/true);
+
+    // Only solid obstacles (trees, boulders, walls, bridge trusses, guardrails)
+    // go on Jolt's obstacle layer — never rideable bridge decks or trail lines.
+    data.clear();
+    terrain::buildObstacles(data);
+    world.clearObstacles();
+    if (!data.indices.empty()) {
+      world.addStaticMesh(packPositions(data), data.indices, /*obstacle=*/true);
     }
+
     data.clear();
     terrain::buildCheckpointMesh(terrain::trackRoute(), data);
     const size_t cairnTriangles = data.indices.size() / 3;

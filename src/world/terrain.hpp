@@ -59,11 +59,25 @@ glm::vec3 normal(float x, float z);
 void buildMesh(MeshData& out);
 
 /**
- * Builds the scenery for the current map - trees, boulders, marker boards.
- * It is drawn but never ridden on: the wheels only ever see `height()`. Empty
- * for `kHill`, which has none.
+ * Builds all prop geometry for the current map — obstacles, rideable bridges
+ * and decks, and visual-only trail markers — for rendering. Empty for `kHill`.
  */
 void buildDecoration(MeshData& out);
+
+/**
+ * Builds only the solid obstacle props (trees, boulders, walls, bridge trusses,
+ * guardrails) for Jolt's obstacle layer. Excludes rideable decks/ramps and
+ * pass-through visual markers so the bike rides over bridges instead of hitting
+ * them. Empty for `kHill`.
+ */
+void buildObstacles(MeshData& out);
+
+/**
+ * Builds only the rideable prop structures (bridges, ramps, decks) for Jolt's
+ * non-moving ground layer so dynamic ragdolls land on them. Empty for maps
+ * without separate rideable structures.
+ */
+void buildRideable(MeshData& out);
 
 /** Where the rider starts on the current map, standing on the ground. */
 glm::vec3 spawnPoint();

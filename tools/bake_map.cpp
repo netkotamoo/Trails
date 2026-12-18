@@ -39,10 +39,12 @@ namespace {
 using trails::mapfmt::DecorationVertex;
 using trails::mapfmt::Header;
 using trails::mapfmt::Header2;
+using trails::mapfmt::Header3;
 using trails::mapfmt::kDecorationScale;
 using trails::mapfmt::kHeightScale;
 using trails::mapfmt::kMagic;
 using trails::mapfmt::kMagic2;
+using trails::mapfmt::kMagic3;
 using trails::mapfmt::RouteStop;
 
 struct Vec3 {
@@ -969,104 +971,71 @@ extern "C" __declspec(dllexport) int trails_bake(const char* objPath, const char
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// Walkable prop surfaces at the trailhead.
+// Alpine prop classification.
 //
-// The author sets the start chalet straight down over the spawn. Its deck sits
-// a hand's breadth above the dirt, so the bike begins *on* the structure - but
-// the wheels only ever read the terrain height field, while the chassis feels
-// the structure as a solid obstacle, and the two disagree: the wheels find
-// nothing under them, and every step's motion is cancelled against the deck.
-// The start becomes a trap.
+// The authored glTF scene puts every structure, bridge, ramp, deck, tree,
+// boulder and trail-edge ribbon alongside the sculpted heightfield. Dumping
+// all of them into one obstacle collider turns wooden bridge decks and start
+// ramps into walls, while lifting them into the terrain grid deforms the
+// sculpted gorges and turns timber decks into dirt.
 //
-// The cure is to fold the surfaces the rider is meant to stand on into the
-// height field, so the wheels and the collider agree. Only up-facing triangles
-// make the cut (a wall, a pillar or a roof soffit is no floor), only those
-// within a step of the dirt beneath them, and only in the trailhead's own
-// vicinity - so the thing dropped over the start line can never block it while
-// every other prop on the mountain stays plain scenery.
+// Instead, each prop primitive is sorted into one of three roles:
+//   * kRideable — decks, ramps and bridge abutments: drawn visually as wood or
+//     stone, added to Jolt on the non-moving ground layer, and queried directly
+//     by terrain::height()/normal()/raycast() without touching the terrain grid.
+//   * kVisual   — pass-through markers (Trail_Edge_Lines): drawn, no collider.
+//   * kObstacle — trees, rocks, pillars, trusses, walls, roofs and guardrails:
+//     drawn and added to Jolt's obstacle layer so the bike bounces off them.
 // ---------------------------------------------------------------------------
-struct GroundLift {
-  float spawnX = 0.0f;
-  float spawnZ = 0.0f;
-  float radius = 40.0f;   // metres around the trailhead treated as "the start"
-  float maxStep = 2.5f;   // how far above the dirt a prop may sit and still be a floor
-  float originX = 0.0f;
-  float originZ = 0.0f;
-  float stepX = 1.0f;
-  float stepZ = 1.0f;
-  int gridX = 0;
-  int gridZ = 0;
-  const std::vector<float>* dirt = nullptr;
-  std::vector<float>* heights = nullptr;
-  std::vector<uint8_t>* cellColor = nullptr;
-  int lifted = 0;
+enum class PropRole {
+  kObstacle,
+  kRideable,
+  kVisual,
 };
 
-/** Rasterises one up-facing prop triangle into the height field, if it is a floor. */
-void liftTriangle(GroundLift& lift, const float tri[3][3], const unsigned char triColor[3][3]) {
-  // Up-facing only. The y of cross(b - a, c - a) tells which way the face looks.
-  const float ux = tri[1][0] - tri[0][0], uz = tri[1][2] - tri[0][2];
-  const float vx = tri[2][0] - tri[0][0], vz = tri[2][2] - tri[0][2];
-  if (uz * vx - ux * vz <= 0.0f) return;
+struct PropBucket {
+  std::vector<Vec3> positions;
+  std::vector<unsigned char> colors;
+};
 
-  // Near the trailhead, or it is not our problem.
-  const float cx = (tri[0][0] + tri[1][0] + tri[2][0]) / 3.0f;
-  const float cz = (tri[0][2] + tri[1][2] + tri[2][2]) / 3.0f;
-  const float dx = cx - lift.spawnX, dz = cz - lift.spawnZ;
-  if (dx * dx + dz * dz > lift.radius * lift.radius) return;
+struct AlpineProps {
+  PropBucket obstacles;
+  PropBucket rideable;
+  PropBucket visual;
+  int rideablePrims = 0;
+  int visualPrims = 0;
+};
 
-  // The triangle's footprint, seen from directly above.
-  const float area = (tri[1][0] - tri[0][0]) * (tri[2][2] - tri[0][2]) -
-                     (tri[2][0] - tri[0][0]) * (tri[1][2] - tri[0][2]);
-  if (std::abs(area) < 1e-6f) return;
+PropRole classifyAlpineProp(const std::string& group, int material,
+                            float localSpanX, float localSpanZ) {
+  if (group == "Trail_Edge_Lines") return PropRole::kVisual;
 
-  const auto cellOf = [](float v, float origin, float step, int count) {
-    const int i = static_cast<int>(std::lround((v - origin) / step));
-    return std::min(std::max(i, 0), count - 1);
-  };
-  const int ix0 = cellOf(std::min({tri[0][0], tri[1][0], tri[2][0]}), lift.originX, lift.stepX, lift.gridX);
-  const int ix1 = cellOf(std::max({tri[0][0], tri[1][0], tri[2][0]}), lift.originX, lift.stepX, lift.gridX);
-  const int iz0 = cellOf(std::min({tri[0][2], tri[1][2], tri[2][2]}), lift.originZ, lift.stepZ, lift.gridZ);
-  const int iz1 = cellOf(std::max({tri[0][2], tri[1][2], tri[2][2]}), lift.originZ, lift.stepZ, lift.gridZ);
-
-  for (int iz = iz0; iz <= iz1; ++iz) {
-    for (int ix = ix0; ix <= ix1; ++ix) {
-      const float px = lift.originX + lift.stepX * static_cast<float>(ix);
-      const float pz = lift.originZ + lift.stepZ * static_cast<float>(iz);
-
-      const float wA =
-          ((tri[1][0] - px) * (tri[2][2] - pz) - (tri[2][0] - px) * (tri[1][2] - pz)) / area;
-      const float wB =
-          ((tri[2][0] - px) * (tri[0][2] - pz) - (tri[0][0] - px) * (tri[2][2] - pz)) / area;
-      const float wC = 1.0f - wA - wB;
-      const float slack = 1e-4f;
-      if (wA < -slack || wB < -slack || wC < -slack) continue;
-
-      const float y = wA * tri[0][1] + wB * tri[1][1] + wC * tri[2][1];
-      const size_t cell = static_cast<size_t>(iz) * static_cast<size_t>(lift.gridX) +
-                          static_cast<size_t>(ix);
-      if (y <= (*lift.heights)[cell]) continue;
-      if (y > (*lift.dirt)[cell] + lift.maxStep) continue;  // too high up to be a floor
-
-      (*lift.heights)[cell] = y;
-      for (int channel = 0; channel < 3; ++channel) {
-        const float mixed = wA * static_cast<float>(triColor[0][channel]) +
-                            wB * static_cast<float>(triColor[1][channel]) +
-                            wC * static_cast<float>(triColor[2][channel]);
-        (*lift.cellColor)[cell * 3 + channel] =
-            static_cast<uint8_t>(std::min(255.0f, std::max(0.0f, mixed)));
-      }
-      ++lift.lifted;
+  // Material indices in trails_alpine_park.glb (materials are unnamed):
+  //   1 = stone foundation / bridge abutments
+  //   2 = warm timber decks, ramps and trusses
+  //   7 = red takeoff lip on the cliff-drop deck
+  if (group == "Summit_Start_Chalet") {
+    if (material == 1 || material == 2) return PropRole::kRideable;
+  } else if (group == "Green_Covered_Timber_Bridge") {
+    // Stone abutments and the 24 m deck are rideable; the narrow 0.8 m side
+    // truss struts (also material 2) stay solid guardrails on the obstacle layer.
+    if (material == 1 || (material == 2 && std::min(localSpanX, localSpanZ) > 2.0f)) {
+      return PropRole::kRideable;
     }
+  } else if (group == "Blue_Raised_Limestone_Castle") {
+    if (material == 2) return PropRole::kRideable;
+  } else if (group == "Blue_Connected_Whale_Tail") {
+    if (material == 2) return PropRole::kRideable;
+  } else if (group == "Red_Cliff_Drop_Deck") {
+    if (material == 2 || material == 7) return PropRole::kRideable;
   }
+  return PropRole::kObstacle;
 }
 
-/** Appends one prop mesh's triangles, placed by `world` and coloured by material.
- *  Triangles that are walkable floors at the trailhead are also lifted onto the
- *  height field when `lift` is given. */
+/** Appends one prop mesh's triangles into its classified bucket (obstacle,
+ *  rideable deck/ramp, or pass-through visual marker). */
 void emitScenery(const Gltf& gltf, const Json& mesh, const Mat4& world,
-                 std::vector<Vec3>& positions, std::vector<unsigned char>& colors,
-                 GroundLift* lift = nullptr) {
+                 const std::string& group, AlpineProps& props) {
   const Json* prims = mesh.find("primitives");
   if (prims == nullptr) return;
 
@@ -1081,7 +1050,8 @@ void emitScenery(const Gltf& gltf, const Json& mesh, const Mat4& world,
 
     float base[3];
     const Json* matField = prim.find("material");
-    materialColor(gltf, matField != nullptr ? static_cast<int>(matField->number) : -1, base);
+    const int material = matField != nullptr ? static_cast<int>(matField->number) : -1;
+    materialColor(gltf, material, base);
 
     const Json* idxField = prim.find("indices");
     const int idxAcc = idxField != nullptr ? static_cast<int>(idxField->number) : -1;
@@ -1089,17 +1059,39 @@ void emitScenery(const Gltf& gltf, const Json& mesh, const Mat4& world,
     const size_t indexCount = idxAcc >= 0 ? gltf.count(idxAcc) : vertexCount;
     if (vertexCount == 0) continue;
 
+    // Local XZ footprint distinguishes wide decks from narrow timber truss beams.
+    float minX = 1.0e30f, maxX = -1.0e30f;
+    float minZ = 1.0e30f, maxZ = -1.0e30f;
+    for (size_t vi = 0; vi < vertexCount; ++vi) {
+      float local[3];
+      if (!gltf.readVec3(posAcc, vi, local)) continue;
+      minX = std::min(minX, local[0]);
+      maxX = std::max(maxX, local[0]);
+      minZ = std::min(minZ, local[2]);
+      maxZ = std::max(maxZ, local[2]);
+    }
+    const float spanX = maxX >= minX ? (maxX - minX) : 0.0f;
+    const float spanZ = maxZ >= minZ ? (maxZ - minZ) : 0.0f;
+
+    const PropRole role = classifyAlpineProp(group, material, spanX, spanZ);
+    PropBucket* bucket = &props.obstacles;
+    if (role == PropRole::kRideable) {
+      bucket = &props.rideable;
+      ++props.rideablePrims;
+    } else if (role == PropRole::kVisual) {
+      bucket = &props.visual;
+      ++props.visualPrims;
+    }
+
     for (size_t t = 0; t + 2 < indexCount; t += 3) {
-      float tri[3][3] = {{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}};
-      unsigned char triColor[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}};
       for (int corner = 0; corner < 3; ++corner) {
         const size_t vi = idxAcc >= 0 ? gltf.readIndex(idxAcc, t + static_cast<size_t>(corner))
                                       : (t + static_cast<size_t>(corner));
         if (vi >= vertexCount) {
-          positions.push_back(Vec3{});
-          colors.push_back(0);
-          colors.push_back(0);
-          colors.push_back(0);
+          bucket->positions.push_back(Vec3{});
+          bucket->colors.push_back(0);
+          bucket->colors.push_back(0);
+          bucket->colors.push_back(0);
           continue;
         }
         float local[3];
@@ -1108,18 +1100,11 @@ void emitScenery(const Gltf& gltf, const Json& mesh, const Mat4& world,
         if (colAcc >= 0) gltf.readVec3(colAcc, vi, rgb);
         float placed[3];
         transformPoint(world, local[0], local[1], local[2], placed);
-        positions.push_back(Vec3{placed[0], placed[1], placed[2]});
-        colors.push_back(toByte(linearToSrgb(rgb[0])));
-        colors.push_back(toByte(linearToSrgb(rgb[1])));
-        colors.push_back(toByte(linearToSrgb(rgb[2])));
-        tri[corner][0] = placed[0];
-        tri[corner][1] = placed[1];
-        tri[corner][2] = placed[2];
-        for (int channel = 0; channel < 3; ++channel) {
-          triColor[corner][channel] = colors[colors.size() - 3 + static_cast<size_t>(channel)];
-        }
+        bucket->positions.push_back(Vec3{placed[0], placed[1], placed[2]});
+        bucket->colors.push_back(toByte(linearToSrgb(rgb[0])));
+        bucket->colors.push_back(toByte(linearToSrgb(rgb[1])));
+        bucket->colors.push_back(toByte(linearToSrgb(rgb[2])));
       }
-      if (lift != nullptr) liftTriangle(*lift, tri, triColor);
     }
   }
 }
@@ -1303,11 +1288,6 @@ extern "C" __declspec(dllexport) int trails_bake_alpine(const char* glbPath,
                  seeded, cells);
   }
 
-  // The dirt on its own, before any prop floor is folded in. A prop may only be
-  // a floor if it is within a step of the ground beneath it, and that has to be
-  // the ground, not a lower prop floor already lifted onto the same cell.
-  const std::vector<float> dirtHeights = heights;
-
   // --- The trailhead, the finish and the route ------------------------------
   std::vector<char> metaFile = readWholeFile(metaPath);
   if (metaFile.empty()) return giveUp("could not read the map meta file");
@@ -1350,20 +1330,7 @@ extern "C" __declspec(dllexport) int trails_bake_alpine(const char* glbPath,
   if (static_cast<int>(spline.size()) < 2) return giveUp("no trail spline in the meta file");
 
   // --- The props, placed by the scene graph ---------------------------------
-  std::vector<Vec3> sceneryPositions;
-  std::vector<unsigned char> sceneryColors;
-  GroundLift lift;
-  lift.spawnX = spawnX;
-  lift.spawnZ = spawnZ;
-  lift.originX = originX;
-  lift.originZ = originZ;
-  lift.stepX = stepX;
-  lift.stepZ = stepZ;
-  lift.gridX = gridX;
-  lift.gridZ = gridZ;
-  lift.dirt = &dirtHeights;
-  lift.heights = &heights;
-  lift.cellColor = &cellColor;
+  AlpineProps props;
   {
     const Json* scenes = gltf.arrayField("scenes");
     const Json* sceneField = document.find("scene");
@@ -1374,40 +1341,51 @@ extern "C" __declspec(dllexport) int trails_bake_alpine(const char* glbPath,
                             : nullptr;
     const Json* roots = scene != nullptr ? scene->find("nodes") : nullptr;
 
-    std::vector<std::pair<int, Mat4>> stack;
+    struct WalkItem {
+      int nodeIndex;
+      Mat4 parentWorld;
+      std::string group;
+    };
+    std::vector<WalkItem> stack;
     if (roots != nullptr) {
       for (const Json& root : roots->items) {
-        stack.emplace_back(static_cast<int>(root.number), Mat4{});
+        stack.push_back(WalkItem{static_cast<int>(root.number), Mat4{}, std::string()});
       }
     }
     while (!stack.empty()) {
-      const std::pair<int, Mat4> top = stack.back();
+      const WalkItem top = std::move(stack.back());
       stack.pop_back();
-      if (top.first < 0 || static_cast<size_t>(top.first) >= nodes->size()) continue;
-      const Json& node = nodes->at(static_cast<size_t>(top.first));
-      const Mat4 world = multiply(top.second, localMatrix(node));
+      if (top.nodeIndex < 0 || static_cast<size_t>(top.nodeIndex) >= nodes->size()) continue;
+      const Json& node = nodes->at(static_cast<size_t>(top.nodeIndex));
+      const Mat4 world = multiply(top.parentWorld, localMatrix(node));
+
+      std::string group = top.group;
+      const Json* nameField = node.find("name");
+      if (nameField != nullptr && nameField->type == Json::Type::kString &&
+          !nameField->text.empty()) {
+        group = nameField->text;
+      }
 
       const Json* meshField = node.find("mesh");
       if (meshField != nullptr) {
         const int mi = static_cast<int>(meshField->number);
         if (mi != terrainMesh && mi >= 0 && static_cast<size_t>(mi) < meshes->size()) {
-          emitScenery(gltf, meshes->at(static_cast<size_t>(mi)), world, sceneryPositions,
-                      sceneryColors, &lift);
+          emitScenery(gltf, meshes->at(static_cast<size_t>(mi)), world, group, props);
         }
       }
       const Json* kids = node.find("children");
       if (kids != nullptr) {
         for (const Json& kid : kids->items) {
-          stack.emplace_back(static_cast<int>(kid.number), world);
+          stack.push_back(WalkItem{static_cast<int>(kid.number), world, group});
         }
       }
     }
   }
-  std::fprintf(gReport, "  props: %zu vertices (%zu triangles)\n", sceneryPositions.size(),
-               sceneryPositions.size() / 3);
-  std::fprintf(gReport, "  walkable prop floors at the trailhead lifted onto the grid: %d cells\n",
-               lift.lifted);
-  if (sceneryPositions.empty()) return giveUp("no scenery was placed by the scene graph");
+  std::fprintf(gReport,
+               "  props: %zu obstacle verts, %zu rideable verts (%d prims), %zu visual verts (%d prims)\n",
+               props.obstacles.positions.size(), props.rideable.positions.size(), props.rideablePrims,
+               props.visual.positions.size(), props.visualPrims);
+  if (props.obstacles.positions.empty()) return giveUp("no scenery was placed by the scene graph");
 
   float minHeight = heights[0];
   float maxHeight = heights[0];
@@ -1415,31 +1393,40 @@ extern "C" __declspec(dllexport) int trails_bake_alpine(const char* glbPath,
     minHeight = std::min(minHeight, h);
     maxHeight = std::max(maxHeight, h);
   }
-  std::fprintf(gReport, "  height range: %.3f .. %.3f m\n", minHeight, maxHeight);
+  std::fprintf(gReport, "  height range: %.3f .. %.3f m (terrain untouched)\n", minHeight,
+               maxHeight);
 
-  // The scenery is stored as int16 offsets from the origin, so the scale has to
-  // cover the whole park - a metre on the far corner has to still fit.
+  // All three prop buckets share one int16 scale sized to the whole park.
   float reach = 1.0f;
-  for (const Vec3& v : sceneryPositions) {
-    reach = std::max(reach, std::max(std::abs(v.x), std::max(std::abs(v.y), std::abs(v.z))));
-  }
+  const auto growReach = [&](const std::vector<Vec3>& pts) {
+    for (const Vec3& v : pts) {
+      reach = std::max(reach, std::max(std::abs(v.x), std::max(std::abs(v.y), std::abs(v.z))));
+    }
+  };
+  growReach(props.obstacles.positions);
+  growReach(props.rideable.positions);
+  growReach(props.visual.positions);
   const float decorationScale = std::min(kDecorationScale, 32000.0f / reach);
 
-  std::vector<DecorationVertex> decoration(sceneryPositions.size());
-  for (size_t i = 0; i < sceneryPositions.size(); ++i) {
-    DecorationVertex vertex;
-    vertex.x = quantise(sceneryPositions[i].x, decorationScale);
-    vertex.y = quantise(sceneryPositions[i].y, decorationScale);
-    vertex.z = quantise(sceneryPositions[i].z, decorationScale);
-    vertex.r = sceneryColors[i * 3 + 0];
-    vertex.g = sceneryColors[i * 3 + 1];
-    vertex.b = sceneryColors[i * 3 + 2];
-    decoration[i] = vertex;
-  }
+  const auto packBucket = [&](const PropBucket& bucket) {
+    std::vector<DecorationVertex> out(bucket.positions.size());
+    for (size_t i = 0; i < bucket.positions.size(); ++i) {
+      DecorationVertex vertex;
+      vertex.x = quantise(bucket.positions[i].x, decorationScale);
+      vertex.y = quantise(bucket.positions[i].y, decorationScale);
+      vertex.z = quantise(bucket.positions[i].z, decorationScale);
+      vertex.r = bucket.colors[i * 3 + 0];
+      vertex.g = bucket.colors[i * 3 + 1];
+      vertex.b = bucket.colors[i * 3 + 2];
+      out[i] = vertex;
+    }
+    return out;
+  };
+  const std::vector<DecorationVertex> decoration = packBucket(props.obstacles);
+  const std::vector<DecorationVertex> rideable = packBucket(props.rideable);
+  const std::vector<DecorationVertex> visual = packBucket(props.visual);
 
   // --- The route -----------------------------------------------------------
-  // The trailhead, the finish and the spline were read before the props, so the
-  // scene graph pass could keep the start clear of the chalet dropped over it.
   std::vector<RouteStop> route;
   {
     const int count = static_cast<int>(spline.size());
@@ -1465,9 +1452,9 @@ extern "C" __declspec(dllexport) int trails_bake_alpine(const char* glbPath,
   std::fprintf(gReport, "  route: %zu stops (%zu cairns and a finish), spawn (%.2f, %.2f)\n",
                route.size(), route.size() - 1, spawnX, spawnZ);
 
-  // --- Write ----------------------------------------------------------------
-  Header2 header{};
-  std::memcpy(header.magic, kMagic2, 4);
+  // --- Write (TSL3) ---------------------------------------------------------
+  Header3 header{};
+  std::memcpy(header.magic, kMagic3, 4);
   header.gridX = static_cast<uint32_t>(gridX);
   header.gridZ = static_cast<uint32_t>(gridZ);
   header.originX = originX;
@@ -1484,6 +1471,8 @@ extern "C" __declspec(dllexport) int trails_bake_alpine(const char* glbPath,
   header.heightStep = heightStep > 0.0f ? heightStep : 1.0f / kHeightScale;
   header.decorationScale = decorationScale;
   header.routeStops = static_cast<uint32_t>(route.size());
+  header.rideableVertices = static_cast<uint32_t>(rideable.size());
+  header.visualVertices = static_cast<uint32_t>(visual.size());
 
   std::vector<int16_t> quantisedHeights(cells);
   for (size_t i = 0; i < cells; ++i) {
@@ -1496,12 +1485,21 @@ extern "C" __declspec(dllexport) int trails_bake_alpine(const char* glbPath,
   std::fwrite(quantisedHeights.data(), sizeof(int16_t), quantisedHeights.size(), out);
   std::fwrite(cellColor.data(), 1, cellColor.size(), out);
   std::fwrite(route.data(), sizeof(RouteStop), route.size(), out);
-  std::fwrite(decoration.data(), sizeof(DecorationVertex), decoration.size(), out);
+  if (!decoration.empty()) {
+    std::fwrite(decoration.data(), sizeof(DecorationVertex), decoration.size(), out);
+  }
+  if (!rideable.empty()) {
+    std::fwrite(rideable.data(), sizeof(DecorationVertex), rideable.size(), out);
+  }
+  if (!visual.empty()) {
+    std::fwrite(visual.data(), sizeof(DecorationVertex), visual.size(), out);
+  }
   std::fclose(out);
 
   const size_t bytes = sizeof(header) + quantisedHeights.size() * sizeof(int16_t) +
                        cellColor.size() + route.size() * sizeof(RouteStop) +
-                       decoration.size() * sizeof(DecorationVertex);
+                       (decoration.size() + rideable.size() + visual.size()) *
+                           sizeof(DecorationVertex);
   std::fprintf(gReport, "  height field %.5f m steps about %.3f m, scenery at %.1f cm\n",
                static_cast<double>(header.heightStep),
                static_cast<double>(header.heightOrigin),
