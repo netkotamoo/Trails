@@ -1,0 +1,2 @@
+// Windows executable icon resource for Trails.exe
+IDI_APP_ICON ICON "trails_icon.ico"

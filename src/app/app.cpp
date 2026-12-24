@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -14,6 +15,8 @@
 #include "audio/audio.hpp"
 #include "bike/bike.hpp"
 #include "bike/bike_model.hpp"
+#include "bike/rider_blob.hpp"
+#include "bike/rider_model.hpp"
 #include "camera/chase_camera.hpp"
 #include "core/config.hpp"
 #include "core/math_utils.hpp"
@@ -22,6 +25,7 @@
 #include "physics/physics_world.hpp"
 #include "render/gl_core.hpp"
 #include "render/hud.hpp"
+#include "render/logo_blob.hpp"
 #include "render/mesh.hpp"
 #include "render/renderer.hpp"
 #include "ui/menu.hpp"
@@ -48,6 +52,262 @@ std::string number(float value) {
 }
 
 std::string integer(int value) { return std::to_string(value); }
+
+// ---------------------------------------------------------------------------
+// Game feel: the crash feedback and the dust/dirt/spark burst.
+//
+// Every number below is a named, inspector-style tuning constant with a unit,
+// so the feel is authored, not buried. The particle pool is a fixed array:
+// spawned into from a ring, integrated on the frame clock and recycled when a
+// particle outlives its life, so a crash costs no heap and no catch-ups.
+// ---------------------------------------------------------------------------
+namespace feel {
+
+// --- Landing thud (not a crash) ---------------------------------------------
+/** Ignore any closing speed below this, in m/s: only a real planting thuds. */
+inline constexpr float kLandingThudMin = 3.0f;    // m/s
+/** Only fire when the bike's reported impact has actually changed, so a single
+ *  landing is a single thud (m/s). */
+inline constexpr float kLandingThudEdge = 0.25f;  // m/s
+/** Impact that maps to the old full landing-shake envelope (m/s). */
+inline constexpr float kLandingShakeScale = 26.0f;  // m/s
+/** Closing speed that counts as a hard landing for the foley (m/s). */
+inline constexpr float kLandingHardRef = 14.0f;     // m/s
+/** Closing speed above which the landing uses the hard foley (m/s). */
+inline constexpr float kLandingFoleyHard = 8.0f;    // m/s
+/** Closing speed above which a fork chirp rides the landing (m/s). */
+inline constexpr float kLandingSpringMin = 6.0f;    // m/s
+
+/** Cadence above which the mixer is told the rider is actually pedalling
+ *  (rpm). Bike exposes no pedalling flag, so it is derived from cadence. */
+inline constexpr float kPedalRpmFloor = 1.0f;       // rpm
+
+// --- Micro-hitstop ----------------------------------------------------------
+/**
+ * A crash briefly slows the *frame clock*, never the simulation: the frame's
+ * elapsed time is multiplied by kHitstopScale for this many real seconds, then
+ * snaps back to 1.0. sim::kFixedDt is never touched, so every fixed step is
+ * still exactly 1/120 s; and because a slowdown only ever asks for fewer steps,
+ * the kMaxSteps catch-up can never be handed a backlog by it.
+ */
+inline constexpr float kHitstopSeconds = 0.06f;   // s of real time
+inline constexpr float kHitstopScale   = 0.25f;   // 1.0 = real time, 0.25 = quarter speed
+
+// --- Crash camera shove -----------------------------------------------------
+/**
+ * Peak eye offset of the directional crash kick, in metres. The magnitude is
+ * the stronger of the two normalised readings below, clamped to the band. It is
+ * deliberately modest: the shove only reports how hard the hit was, it is never
+ * used to disguise a physics problem.
+ */
+inline constexpr float kShakeForceForFull = 1800.0f;  // N of CrashEvent.impactForce for a full kick
+inline constexpr float kShakeSpeedForFull = 16.0f;    // m/s of CrashEvent.impactSpeed for a full kick
+inline constexpr float kShakeMin          = 0.06f;    // m
+inline constexpr float kShakeMax          = 0.30f;    // m
+inline constexpr float kShakeDuration     = 0.45f;    // s
+
+// --- Dust / dirt / spark burst ----------------------------------------------
+/** Hard cap on live particles; the whole pool is preallocated once. 256 leaves
+ *  room for one burst still fading when the next crash lands. */
+inline constexpr int kParticlePool = 256;
+/** Particles thrown by one crash - well under the pool, so a burst never evicts
+ *  a particle that is still visibly mid-life. */
+inline constexpr int kCrashBurstCount = 96;
+/** Hot sparks mixed in over the dust (a small, bright minority). */
+inline constexpr int kCrashSparkCount = 14;
+/** Base ejection speed off the contact point, m/s, before jitter. */
+inline constexpr float kBurstSpeed = 4.6f;        // m/s
+/** Ejection-speed jitter, +/- m/s, so the cloud fans rather than shells out. */
+inline constexpr float kBurstSpeedJitter = 3.0f;  // m/s
+/** Half-angle of the ejection cone about the contact normal (rad, ~49 deg). */
+inline constexpr float kBurstSpread = 0.85f;      // rad
+/** Fraction of the bike's own horizontal speed carried into the burst. */
+inline constexpr float kBurstCarry = 0.35f;       // 0..1
+/** Particle life, seconds, plus/minus this jitter. */
+inline constexpr float kParticleLife = 0.85f;         // s
+inline constexpr float kParticleLifeJitter = 0.45f;   // s
+/** Billboard size at birth, metres. */
+inline constexpr float kParticleSize = 0.16f;     // m
+/** Extra size at the end of life, as a fraction of the birth size, so dust
+ *  puffs outward as it dies. */
+inline constexpr float kParticleSizeGrow = 0.9f;
+/** Downward pull on a particle, m/s^2 - a touch under gravity so dust hangs and
+ *  reads as dust rather than as gravel. */
+inline constexpr float kParticleGravity = 7.5f;   // m/s^2
+/** Linear air drag on a particle, 1/s: how fast it sheds its launch speed. */
+inline constexpr float kParticleDrag = 2.4f;      // 1/s
+/** A particle this close to the ground is scaled away to nothing (metres). */
+inline constexpr float kParticleGroundFade = 0.15f;  // m
+
+struct Particle {
+  glm::vec3 position{0.0f};
+  glm::vec3 velocity{0.0f};
+  float life = 0.0f;      // s remaining; <= 0 marks the slot free
+  float lifeMax = 1.0f;   // s it started with, for the fade
+  float size = 0.0f;      // m, birth size
+  glm::vec3 color{1.0f};  // linear
+};
+
+/** A tiny reproducible PRNG (LCG), so a given crash always fans the same way
+ *  and no two particles in a burst repeat. */
+inline float randUnit(std::uint32_t& state) {
+  state = state * 1664525u + 1013904223u;
+  return static_cast<float>(state >> 8) * (1.0f / 16777216.0f);  // [0, 1)
+}
+
+/** Dust colour for the surface a crash found: dirt, grass, rock or timber. */
+inline glm::vec3 surfaceDustColor(SurfaceType surface) {
+  switch (surface) {
+    case SurfaceType::kDirt:   return glm::vec3(0.40f, 0.29f, 0.17f);
+    case SurfaceType::kGrass:  return glm::vec3(0.28f, 0.40f, 0.19f);
+    case SurfaceType::kRock:   return glm::vec3(0.50f, 0.48f, 0.45f);
+    case SurfaceType::kWood:   return glm::vec3(0.45f, 0.34f, 0.21f);
+    case SurfaceType::kGravel: return glm::vec3(0.58f, 0.52f, 0.42f);
+    case SurfaceType::kUnknown: break;
+  }
+  return glm::vec3(0.40f, 0.32f, 0.22f);
+}
+
+/** Spawns a small low-lying spray of dust, pebbles or scrape sparks from the
+ *  preallocated particle ring (zero heap allocations). */
+inline void spawnTrailSpray(std::array<Particle, kParticlePool>& pool, int& cursor,
+                            const glm::vec3& origin, const glm::vec3& dirHint,
+                            const glm::vec3& color, int count, float speedBase,
+                            float sizeScale, bool withSparks, std::uint32_t& rng) {
+  glm::vec3 n = glm::dot(dirHint, dirHint) > 1e-6f ? glm::normalize(dirHint)
+                                                   : glm::vec3(0.0f, 1.0f, 0.0f);
+  glm::vec3 t1 = glm::cross(n, glm::vec3(0.0f, 1.0f, 0.0f));
+  if (glm::dot(t1, t1) < 1e-6f) t1 = glm::cross(n, glm::vec3(1.0f, 0.0f, 0.0f));
+  t1 = glm::normalize(t1);
+  const glm::vec3 t2 = glm::cross(n, t1);
+
+  for (int i = 0; i < count; ++i) {
+    Particle& p = pool[static_cast<size_t>(cursor)];
+    cursor = (cursor + 1) % kParticlePool;
+    const float angle = randUnit(rng) * (2.0f * math::kPi);
+    const float radial = std::sqrt(randUnit(rng));
+    const float cone = 0.65f * radial;
+    const glm::vec3 tangent = t1 * std::cos(angle) + t2 * std::sin(angle);
+    const glm::vec3 dir = n * std::cos(cone) + tangent * std::sin(cone);
+    const float spd = std::max(0.4f, speedBase * (0.55f + 0.85f * randUnit(rng)));
+    const bool spark = withSparks && (i % 3 == 0);
+    p.position = origin + n * 0.03f + tangent * (0.04f * radial);
+    p.velocity = dir * spd;
+    p.lifeMax = (0.32f + 0.30f * randUnit(rng)) * (spark ? 0.75f : 1.0f);
+    p.life = p.lifeMax;
+    p.size = kParticleSize * sizeScale * (spark ? 0.45f : (0.65f + 0.55f * randUnit(rng)));
+    p.color = spark ? glm::vec3(1.0f, 0.72f, 0.30f) : color;
+  }
+}
+
+/** Throws `count` particles off `origin`, fanned about `normal` and carried
+ *  along by the bike's own horizontal motion. */
+inline void spawnBurst(std::array<Particle, kParticlePool>& pool, int& cursor,
+                       const glm::vec3& origin, const glm::vec3& normal,
+                       const glm::vec3& carry, const glm::vec3& dust, int count,
+                       std::uint32_t& rng) {
+  glm::vec3 n = normal;
+  if (glm::dot(n, n) < 1e-6f) n = glm::vec3(0.0f, 1.0f, 0.0f);
+  n = glm::normalize(n);
+  glm::vec3 t1 = glm::cross(n, glm::vec3(0.0f, 1.0f, 0.0f));
+  if (glm::dot(t1, t1) < 1e-6f) t1 = glm::cross(n, glm::vec3(1.0f, 0.0f, 0.0f));
+  t1 = glm::normalize(t1);
+  const glm::vec3 t2 = glm::cross(n, t1);
+
+  for (int i = 0; i < count; ++i) {
+    Particle& p = pool[static_cast<size_t>(cursor)];
+    cursor = (cursor + 1) % kParticlePool;
+    const float angle = randUnit(rng) * (2.0f * math::kPi);
+    const float radial = std::sqrt(randUnit(rng));  // uniform inside the cone
+    const float cone = kBurstSpread * radial;
+    const float sa = std::sin(cone);
+    const float ca = std::cos(cone);
+    const glm::vec3 tangent = t1 * std::cos(angle) + t2 * std::sin(angle);
+    const glm::vec3 dir = n * ca + tangent * sa;
+    const float speed =
+        kBurstSpeed + (randUnit(rng) - 0.5f) * 2.0f * kBurstSpeedJitter;
+    const bool spark = i < kCrashSparkCount;
+    p.position = origin + n * 0.04f + tangent * (0.05f * radial);
+    p.velocity = dir * (speed > 0.0f ? speed : 0.0f) + carry * kBurstCarry;
+    p.lifeMax = kParticleLife + (randUnit(rng) - 0.5f) * 2.0f * kParticleLifeJitter;
+    p.life = p.lifeMax;
+    p.size = kParticleSize * (spark ? 0.5f : (0.7f + randUnit(rng) * 0.6f));
+    p.color = spark ? glm::vec3(1.0f, 0.66f, 0.28f) : dust;
+  }
+}
+
+/** Advances every live particle one rendered frame. Pure visual layer: this is
+ *  called on the frame clock, never the fixed-step sim. */
+inline void integrateParticles(std::array<Particle, kParticlePool>& pool, float dt) {
+  if (dt <= 0.0f) return;
+  for (Particle& p : pool) {
+    if (p.life <= 0.0f) continue;
+    p.life -= dt;
+    if (p.life <= 0.0f) {
+      p.life = 0.0f;
+      continue;
+    }
+    const glm::vec3 v = p.velocity;
+    p.velocity += glm::vec3(0.0f, -kParticleGravity, 0.0f) * dt;
+    p.velocity -= v * (kParticleDrag * dt);
+    p.position += p.velocity * dt;
+  }
+}
+
+/** Reserves the particle buffers once, so a burst never reallocates. */
+inline void reserveParticleMesh(MeshData& out) {
+  out.vertices.reserve(static_cast<size_t>(kParticlePool) * 4u);
+  out.indices.reserve(static_cast<size_t>(kParticlePool) * 6u);
+}
+
+/** Builds camera-facing billboards for the live particles; returns the count.
+ *  `out` keeps its capacity between frames, so after the first call this is
+ *  allocation-free. */
+inline int buildParticleMesh(const std::array<Particle, kParticlePool>& pool,
+                             const CameraView& camera, MeshData& out) {
+  out.clear();
+  const glm::mat4& v = camera.view;
+  glm::vec3 right(v[0][0], v[1][0], v[2][0]);
+  glm::vec3 up(v[0][1], v[1][1], v[2][1]);
+  if (glm::dot(right, right) < 1e-6f) right = glm::vec3(1.0f, 0.0f, 0.0f);
+  else right = glm::normalize(right);
+  if (glm::dot(up, up) < 1e-6f) up = glm::vec3(0.0f, 1.0f, 0.0f);
+  else up = glm::normalize(up);
+  const glm::vec3 face = glm::normalize(glm::cross(right, up));
+
+  int live = 0;
+  for (const Particle& p : pool) {
+    if (p.life <= 0.0f) continue;
+    const float fade = math::clamp01(p.life / p.lifeMax);
+    // Puff out a little as it dies, then shrink to nothing; with no per-vertex
+    // alpha this shrinking is what reads as dissipating.
+    const float grow = 1.0f + kParticleSizeGrow * (1.0f - fade);
+    const float lift = p.position.y - terrain::height(p.position.x, p.position.z);
+    const float size =
+        p.size * grow * fade * math::clamp01(lift / kParticleGroundFade);
+    if (size < 1e-4f) continue;
+
+    const glm::vec3 a = p.position + (-right - up) * size;
+    const glm::vec3 b = p.position + (right - up) * size;
+    const glm::vec3 c = p.position + (right + up) * size;
+    const glm::vec3 d = p.position + (-right + up) * size;
+    const uint32_t base = static_cast<uint32_t>(out.vertices.size());
+    out.vertices.push_back({a, face, p.color});
+    out.vertices.push_back({b, face, p.color});
+    out.vertices.push_back({c, face, p.color});
+    out.vertices.push_back({d, face, p.color});
+    out.indices.push_back(base + 0);
+    out.indices.push_back(base + 1);
+    out.indices.push_back(base + 2);
+    out.indices.push_back(base + 0);
+    out.indices.push_back(base + 2);
+    out.indices.push_back(base + 3);
+    ++live;
+  }
+  return live;
+}
+
+}  // namespace feel
 
 // ---------------------------------------------------------------------------
 // Milestone 4: the heads-up display.
@@ -764,6 +1024,230 @@ int runSelfTest() {
     }
   }
 
+  // --- Milestone 3b: the articulated rider - sixteen bodies, no box --------
+  // The mission's absolute rule, checked against the built rig rather than
+  // merely asserted: sixteen bones with sixteen real masses, cranks locked to
+  // the wheels, and a crash that spawns sixteen limbs at sixteen separate
+  // places which then fall loose on their own. None of that is possible unless
+  // every segment is its own Jolt body - a single box cannot move as sixteen.
+  {
+    const std::array<RigBone, kRigSegmentCount>& bones = rigBones();
+    bool bonesSound = true;
+    float massSum = 0.0f;
+    for (int i = 0; i < kRigSegmentCount; ++i) {
+      const RigBone& bone = bones[static_cast<size_t>(i)];
+      if (bone.length <= 0.0f || bone.radius <= 0.0f || bone.mass <= 0.0f) bonesSound = false;
+      massSum += bone.mass;
+    }
+    report("the rider is sixteen real bones, not one merged hull",
+           bonesSound && kRigSegmentCount == 16, integer(kRigSegmentCount) + " segments");
+    report("the sixteen limb masses add up to the rider's weight",
+           std::abs(massSum - rig::kMass) < 0.5f,
+           "sum " + number(massSum) + " kg vs rider " + number(rig::kMass) + " kg");
+
+    // --- The five baked rider outfits -------------------------------------
+    // The authored bikers are bound offline onto these same sixteen bones
+    // (tools/bake_rider.cpp). Each outfit has to decode, and each has to fill
+    // all sixteen groups with geometry that actually sits on its own bone: a
+    // limb is at most half a metre from its proximal joint, so a vertex further
+    // away than that means the bind, not the model, is wrong.
+    {
+      bool everyOutfit = true;
+      bool everyGroup = true;
+      bool onBone = true;
+      float worstReach = 0.0f;
+      for (int outfit = 0; outfit < riderblob::kOutfitCount; ++outfit) {
+        std::array<MeshData, kRigSegmentCount> skin;
+        if (!loadRiderOutfit(outfit, skin)) {
+          everyOutfit = false;
+          continue;
+        }
+        for (int i = 0; i < kRigSegmentCount; ++i) {
+          const MeshData& group = skin[static_cast<size_t>(i)];
+          if (group.indices.empty()) everyGroup = false;
+          const float limit = bones[static_cast<size_t>(i)].length + 0.35f;
+          for (const Vertex& v : group.vertices) {
+            const float reach = glm::length(v.position);
+            if (reach > limit) onBone = false;
+            worstReach = std::max(worstReach, reach);
+          }
+        }
+      }
+      report("all five baked rider outfits decode onto the sixteen bones",
+             everyOutfit && everyGroup,
+             integer(riderblob::kOutfitCount) + " outfits, " +
+                 integer(kRigSegmentCount) + " groups each");
+      report("every outfit's geometry sits on the bone it was bound to", onBone,
+             "furthest vertex " + number(worstReach) + " m from its joint");
+    }
+
+    // --- Pedalling: the cranks are locked to the wheels -------------------
+    physics::World world;
+    Bike bike;
+    bike.setWorld(&world);
+    bike.reset(terrain::spawnPoint(), 0.0f);
+    BikeInput drive;
+    drive.throttle = 1.0f;
+    for (int i = 0; i < 360; ++i) {  // 3 s to get rolling
+      bike.step(drive, sim::kFixedDt);
+      world.step(sim::kFixedDt);
+    }
+    // Sum the crank phase over a second, unwrapping the 2*pi seam, so a swept
+    // total cannot be faked by a single noisy read.
+    float crankSwept = 0.0f;
+    float previousCrank = bike.crankAngle();
+    for (int i = 0; i < 120; ++i) {
+      bike.step(drive, sim::kFixedDt);
+      world.step(sim::kFixedDt);
+      float delta = bike.crankAngle() - previousCrank;
+      if (delta < -math::kPi) delta += 2.0f * math::kPi;
+      if (delta > math::kPi) delta -= 2.0f * math::kPi;
+      crankSwept += delta;
+      previousCrank = bike.crankAngle();
+    }
+    const float cadence = bike.pedalRPM();
+    report("the cranks turn with the wheels while the rider pedals",
+           crankSwept > 1.0f && cadence > rig::kCadenceMin,
+           "crank swept " + number(crankSwept) + " rad at " + number(cadence) + " rpm");
+
+    for (int i = 0; i < 120; ++i) {  // let the pedals go: a second freewheeling
+      bike.step(BikeInput{}, sim::kFixedDt);
+      world.step(sim::kFixedDt);
+    }
+    report("the cranks freewheel down instead of snapping to rest",
+           bike.pedalRPM() < cadence * 0.5f,
+           number(cadence) + " rpm -> " + number(bike.pedalRPM()) + " rpm");
+
+    // --- A crash throws sixteen limbs, and they fall loose ----------------
+    physics::World crashWorld;
+    Bike crashed;
+    crashed.setWorld(&crashWorld);
+    crashed.reset(terrain::spawnPoint(), 0.0f);
+    for (int i = 0; i < 120; ++i) {  // settle on the dirt
+      crashed.step(BikeInput{}, sim::kFixedDt);
+      crashWorld.step(sim::kFixedDt);
+    }
+    BikeInput charge;
+    charge.preload = true;
+    for (int i = 0; i < 40; ++i) {
+      crashed.step(charge, sim::kFixedDt);
+      crashWorld.step(sim::kFixedDt);
+    }
+    crashed.step(BikeInput{}, sim::kFixedDt);  // release the preload
+    crashWorld.step(sim::kFixedDt);
+
+    BikeInput whip;
+    whip.roll = 1.0f;
+    bool articulated = false;
+    for (int i = 0; i < 900 && !articulated; ++i) {
+      crashed.step(whip, sim::kFixedDt);
+      crashWorld.step(sim::kFixedDt);
+      articulated = crashed.ragdollActive();
+    }
+    report("a crash spawns the sixteen-limb rider, not a single body", articulated,
+           articulated ? "articulated rider live" : "no ragdoll spawned");
+
+    if (articulated) {
+      std::array<glm::vec3, kRigSegmentCount> first;
+      std::array<glm::quat, kRigSegmentCount> firstRot;
+      for (int i = 0; i < kRigSegmentCount; ++i) {
+        first[i] = crashed.limbPosition(i);
+        firstRot[i] = crashed.limbOrientation(i);
+      }
+      float closest = 1e9f;
+      for (int i = 0; i < kRigSegmentCount; ++i) {
+        for (int j = i + 1; j < kRigSegmentCount; ++j) {
+          closest = std::min(closest, glm::length(first[i] - first[j]));
+        }
+      }
+      report("the sixteen limbs spawn at sixteen separate places",
+             closest > 0.02f, "closest pair " + number(closest) + " m apart");
+
+      const std::array<glm::vec3, kRigSegmentCount> before = first;
+      for (int i = 0; i < 60; ++i) {  // half a second of falling
+        crashed.step(BikeInput{}, sim::kFixedDt);
+        crashWorld.step(sim::kFixedDt);
+      }
+      const bool stillLive = crashed.ragdollActive();
+      float moved = 0.0f;
+      float spread = 1e9f;
+      if (stillLive) {
+        for (int i = 0; i < kRigSegmentCount; ++i) {
+          moved = std::max(moved, glm::length(crashed.limbPosition(i) - before[i]));
+          for (int j = i + 1; j < kRigSegmentCount; ++j) {
+            spread = std::min(spread, glm::length(crashed.limbPosition(i) -
+                                                  crashed.limbPosition(j)));
+          }
+        }
+      }
+      report("the limbs keep tumbling on their own instead of freezing stiff",
+             stillLive && moved > 0.05f && spread > 0.02f,
+             "one limb moved " + number(moved) + " m, closest pair now " +
+                 number(spread) + " m apart");
+
+      // --- Joint integrity: the body must stay a body, not stretch apart ----
+      // The one objective test of the "human, not a liquid" rule, and the one
+      // the eye cannot fake. Every joint pins one shared pivot point into two
+      // bodies at once; a joint that holds keeps those two reconstructions of
+      // the pivot on top of each other, and a joint that fails lets them drift
+      // apart - which *is* the liquid read, an arm sliding out of its torso.
+      //
+      // The pivot at spawn is the child's proximal bone end. Rebuilding it from
+      // each body's own spawn offset cancels the fact that the two bodies sit
+      // at different places, so the gap measures drift and nothing else. The
+      // plain parent/child *rest distance* changes when a joint simply bends
+      // (the child swings around the pivot), so it is checked against the
+      // distance a rigid joint could reach at most - never more - rather than
+      // against its spawn value, which bending legitimately moves.
+      for (int i = 0; i < 60; ++i) {  // 60 more, so 120 steps from the spawn
+        crashed.step(BikeInput{}, sim::kFixedDt);
+        crashWorld.step(sim::kFixedDt);
+      }
+      const std::array<RigBone, kRigSegmentCount>& rig = rigBones();
+      float worstGap = 0.0f;    // metres the two pivot reconstructions drifted
+      float worstReach = 0.0f;  // rest distance / rigid maximum (stretch > 1)
+      const char* worstJoint = "";
+      const bool jointsHeld = crashed.ragdollActive();
+      if (jointsHeld) {
+        for (int i = 0; i < kRigSegmentCount; ++i) {
+          const int parent = rig[static_cast<size_t>(i)].parent;
+          if (parent < 0) continue;
+          const glm::vec3 pivot =
+              first[static_cast<size_t>(i)] -
+              firstRot[static_cast<size_t>(i)] *
+                  glm::vec3(0.0f, rig[static_cast<size_t>(i)].length * 0.5f, 0.0f);
+          const glm::vec3 parentOffset =
+              glm::inverse(firstRot[static_cast<size_t>(parent)]) *
+              (pivot - first[static_cast<size_t>(parent)]);
+          const glm::vec3 childOffset =
+              glm::inverse(firstRot[static_cast<size_t>(i)]) *
+              (pivot - first[static_cast<size_t>(i)]);
+          const glm::vec3 parentPivot =
+              crashed.limbPosition(parent) +
+              crashed.limbOrientation(parent) * parentOffset;
+          const glm::vec3 childPivot =
+              crashed.limbPosition(i) + crashed.limbOrientation(i) * childOffset;
+          const float gap = glm::length(parentPivot - childPivot);
+          if (gap > worstGap) {
+            worstGap = gap;
+            worstJoint = rigSegmentName(i);
+          }
+          const float rigidMax =
+              glm::length(first[static_cast<size_t>(parent)] - pivot) +
+              rig[static_cast<size_t>(i)].length * 0.5f;
+          const float d1 = glm::length(crashed.limbPosition(i) -
+                                       crashed.limbPosition(parent));
+          if (rigidMax > 1e-4f) worstReach = std::max(worstReach, d1 / rigidMax);
+        }
+      }
+      report("the joints hold the skeleton together, stretching no limb away",
+             jointsHeld && worstGap < 0.05f && worstReach < 1.10f,
+             "worst joint gap " + number(worstGap) + " m at " +
+                 std::string(worstJoint) + ", worst rest distance " +
+                 number(worstReach) + "x the rigid maximum");
+    }
+  }
+
   // --- Milestone 4: the sculpted test table-top ----------------------------
   {
     // The jump is sculpted on top of the hill, so to see how much it adds we
@@ -1144,6 +1628,113 @@ int runSelfTest() {
     report("the audio device starts and stops cleanly", started,
            started ? "silent (null) backend opened" : "device init failed");
     audio.shutdown();
+
+    // All 23 embedded Ogg Vorbis recordings decode cleanly, and every new loop
+    // and gameplay SFX renders finite, non-silent stereo audio.
+    report("all 23 embedded bike sound recordings decode into memory",
+           AudioSynth::loadedClipCount() == 23,
+           integer(AudioSynth::loadedClipCount()) + "/23 Ogg Vorbis clips");
+
+    const Sfx kNewSfx[] = {Sfx::kJumpLaunch, Sfx::kSpring,       Sfx::kBrakeSkid,
+                           Sfx::kStairsStones, Sfx::kTunnelPass, Sfx::kGatePass,
+                           Sfx::kObstacleScrape};
+    bool allSfxAudible = true;
+    float minSfxPeak = 1.0f;
+    for (const Sfx sfx : kNewSfx) {
+      AudioSynth probe;
+      probe.prepare(48000.0);
+      probe.setState(idle);
+      probe.setVolumes(1.0f, 1.0f, 0.0f);
+      probe.trigger(sfx, 1.0f);
+      probe.render(buffer.data(), 4800);
+      if (!(probe.lastPeak() > 0.05f && probe.lastPeak() <= 1.0f &&
+            std::isfinite(probe.lastRms()))) {
+        allSfxAudible = false;
+      }
+      minSfxPeak = std::min(minSfxPeak, probe.lastPeak());
+    }
+    report("jump, suspension, brake, stone, tunnel, gate and scrape SFX fire cleanly",
+           allSfxAudible, "quietest transient peak " + number(minSfxPeak));
+
+    AudioState woodRide = fast;
+    woodRide.surface = static_cast<int>(SurfaceType::kWood);
+    woodRide.wallride = true;
+    settle(woodRide, 1.0f, 1.0f, 0.0f);
+    const float woodRms = synth.lastRms();
+
+    AudioState gravelRide = fast;
+    gravelRide.surface = static_cast<int>(SurfaceType::kGravel);
+    gravelRide.braking = 0.85f;
+    settle(gravelRide, 1.0f, 1.0f, 0.0f);
+    const float gravelBrakeRms = synth.lastRms();
+
+    AudioState pedalRide = fast;
+    pedalRide.pedaling = true;
+    pedalRide.pedalRPM = 95.0f;
+    settle(pedalRide, 1.0f, 1.0f, 0.0f);
+    const float pedalRms = synth.lastRms();
+
+    report("recorded drivetrain, braking, wood-bridge and gravel loops mix cleanly",
+           woodRms > 0.01f && gravelBrakeRms > 0.01f && pedalRms > 0.01f &&
+               std::isfinite(woodRms + gravelBrakeRms + pedalRms),
+           "wood " + number(woodRms) + ", gravel+brake " + number(gravelBrakeRms) +
+               ", pedal " + number(pedalRms));
+  }
+
+  // --- Embedded application logo & new bike/rider animations ----------------
+  {
+    std::vector<unsigned char> logoPixels;
+    std::vector<unsigned char> icon48;
+    const bool logoOk = logoblob::decodeLogo256(logoPixels);
+    if (logoOk) logoblob::downsampleRgba(logoPixels, 48, icon48);
+    report("the embedded 256x256 RGBA application logo decodes and downsamples",
+           logoOk && logoPixels.size() == static_cast<size_t>(logoblob::kLogoBytes) &&
+               icon48.size() == 48u * 48u * 4u,
+           integer(static_cast<int>(logoPixels.size())) + " B RGBA8");
+
+    MeshData steerMesh, lowerMesh, swingMesh;
+    buildBikeSteerMesh(steerMesh);
+    buildBikeForkLowerMesh(lowerMesh);
+    buildBikeSwingarmMesh(swingMesh);
+    report("the articulated fork stanchions, fork lowers and swingarm build cleanly",
+           !steerMesh.indices.empty() && !lowerMesh.indices.empty() &&
+               !swingMesh.indices.empty(),
+           integer(static_cast<int>((steerMesh.indices.size() + lowerMesh.indices.size() +
+                                     swingMesh.indices.size()) /
+                                    3)) +
+               " suspension triangles");
+
+    MeshData mtbFrame, mtbSteer, mtbRear, mtbFront;
+    const bool mtbOk = loadEnduroBikeMeshes(mtbFrame, mtbSteer, mtbRear, mtbFront);
+    report("the embedded Enduro MTB model decodes cleanly into 4 moving parts",
+           mtbOk && !mtbFrame.indices.empty() && !mtbSteer.indices.empty() &&
+               !mtbRear.indices.empty() && !mtbFront.indices.empty(),
+           integer(static_cast<int>((mtbFrame.indices.size() + mtbSteer.indices.size() +
+                                     mtbRear.indices.size() + mtbFront.indices.size()) /
+                                    3)) +
+               " Enduro MTB triangles");
+
+    PedalPayload neutralPose;
+    PedalPayload preloadPose;
+    preloadPose.preloadCharge = 1.0f;
+    PedalPayload brakePose;
+    brakePose.brakingFactor = 1.0f;
+    PedalPayload duckPose;
+    duckPose.tunnelDuck = 1.0f;
+    const RiderPose rNeutral = rideRiderPoseLocal(neutralPose);
+    const RiderPose rPreload = rideRiderPoseLocal(preloadPose);
+    const RiderPose rBrake = rideRiderPoseLocal(brakePose);
+    const RiderPose rDuck = rideRiderPoseLocal(duckPose);
+    const int pelvisIdx = static_cast<int>(RigSegment::kPelvis);
+    const int headIdx = static_cast<int>(RigSegment::kHead);
+    report("rider IK animates preload squat, braking weight-back and tunnel duck",
+           rPreload.position[pelvisIdx].y < rNeutral.position[pelvisIdx].y - 0.08f &&
+               rBrake.position[pelvisIdx].z < rNeutral.position[pelvisIdx].z - 0.08f &&
+               rDuck.position[headIdx].z > rNeutral.position[headIdx].z + 0.06f,
+           "preload dy " +
+               number(rPreload.position[pelvisIdx].y - rNeutral.position[pelvisIdx].y) +
+               " m, brake dz " +
+               number(rBrake.position[pelvisIdx].z - rNeutral.position[pelvisIdx].z) + " m");
   }
 
   // --- Milestone 6b: difficulty --------------------------------------------
@@ -1684,6 +2275,17 @@ int runSelfTest() {
              edgeProbe.hit ? "blocked by trail edge line" : "clear");
     }
 
+    // 9. Surface & covered-bridge detection on Alpine's Green Covered Timber Bridge.
+    {
+      const SurfaceType bridgeSurf = terrain::surfaceAt(-163.0f, 322.0f);
+      const float deckH = terrain::height(-163.0f, 322.0f);
+      const bool covered = terrain::underWoodenCover(-163.0f, deckH + 1.1f, 322.0f);
+      report("alpine covered timber bridge reports wood surface and overhead tunnel cover",
+             bridgeSurf == SurfaceType::kWood && covered,
+             std::string(bridgeSurf == SurfaceType::kWood ? "wood" : "other") +
+                 (covered ? ", covered" : ", open"));
+    }
+
     terrain::setMap(terrain::MapId::kHill);
   }
 
@@ -1714,6 +2316,24 @@ int runGame(const AppConfig& config) {
     std::fprintf(stderr, "[app] could not create a window: %s\n", glfwErrorText().c_str());
     glfwTerminate();
     return 1;
+  }
+  {
+    std::vector<unsigned char> icon256;
+    std::vector<unsigned char> icon48;
+    std::vector<unsigned char> icon32;
+    std::vector<unsigned char> icon16;
+    if (logoblob::decodeLogo256(icon256)) {
+      logoblob::downsampleRgba(icon256, 48, icon48);
+      logoblob::downsampleRgba(icon256, 32, icon32);
+      logoblob::downsampleRgba(icon256, 16, icon16);
+      GLFWimage icons[4] = {
+          {256, 256, icon256.data()},
+          {48, 48, icon48.data()},
+          {32, 32, icon32.data()},
+          {16, 16, icon16.data()},
+      };
+      glfwSetWindowIcon(window, 4, icons);
+    }
   }
   glfwMakeContextCurrent(window);
   glfwSwapInterval(1);
@@ -1756,6 +2376,14 @@ int runGame(const AppConfig& config) {
   Mesh terrainMesh;
   Mesh sceneryMesh;
   Mesh checkpointMesh;
+  Mesh tunnelMesh;
+
+  // Game feel: the pooled dust/dirt/spark burst. One dynamic mesh is rebuilt
+  // and re-uploaded each frame from a fixed pool, so a crash costs no heap and
+  // reserves its vertex/index capacity once.
+  Mesh particleMesh;
+  MeshData particleData;
+  feel::reserveParticleMesh(particleData);
 
   // The trees and rocks. The wheel rays only ever see terrain::height(), which
   // knows nothing of scenery; only this world does. It is handed to the bike so
@@ -1807,6 +2435,9 @@ int runGame(const AppConfig& config) {
     terrain::buildCheckpointMesh(terrain::trackRoute(), data);
     const size_t cairnTriangles = data.indices.size() / 3;
     checkpointMesh.upload(data);
+    data.clear();
+    terrain::buildTunnelMesh(data);
+    tunnelMesh.upload(data);
     std::printf("[app] %s: %s\n", terrain::mapName(id), terrain::mapSummary().c_str());
     std::printf("[app] %zu ground triangles, %zu scenery triangles, %zu cairn triangles\n",
                 surfaceTriangles, sceneryTriangles, cairnTriangles);
@@ -1814,19 +2445,66 @@ int runGame(const AppConfig& config) {
   loadTerrain(terrain::map());
 
   Mesh bikeFrameMesh;
-  Mesh bikeRiderMesh;
-  Mesh bikeWheelMesh;
+  Mesh bikeSteerMesh;
+  Mesh bikeForkLowerMesh;
+  Mesh bikeSwingarmMesh;
+  Mesh bikeCrankMesh;
+  Mesh bikePedalMesh;
+  Mesh bikeRearWheelMesh;
+  Mesh bikeFrontWheelMesh;
+  bool usingEnduroMtb = false;
+  // The rider is sixteen separate segment meshes - the same sixteen bodies a
+  // crash throws - never one merged body mesh.
+  std::array<Mesh, kRigSegmentCount> bikeRiderMeshes;
   {
+    MeshData frameData, steerData, rearData, frontData;
+    if (loadEnduroBikeMeshes(frameData, steerData, rearData, frontData)) {
+      usingEnduroMtb = true;
+      bikeFrameMesh.upload(frameData);
+      bikeSteerMesh.upload(steerData);
+      bikeRearWheelMesh.upload(rearData);
+      bikeFrontWheelMesh.upload(frontData);
+      std::printf("[app] loaded Enduro MTB model (%zu triangles)\n",
+                  (frameData.indices.size() + steerData.indices.size() +
+                   rearData.indices.size() + frontData.indices.size()) / 3);
+    } else {
+      MeshData data;
+      buildBikeFrameMesh(data);
+      bikeFrameMesh.upload(data);
+      data.clear();
+      buildBikeSteerMesh(data);
+      bikeSteerMesh.upload(data);
+      data.clear();
+      buildBikeForkLowerMesh(data);
+      bikeForkLowerMesh.upload(data);
+      data.clear();
+      buildBikeSwingarmMesh(data);
+      bikeSwingarmMesh.upload(data);
+      data.clear();
+      buildBikeWheelMesh(data);
+      bikeRearWheelMesh.upload(data);
+      bikeFrontWheelMesh.upload(data);
+    }
     MeshData data;
-    buildBikeFrameMesh(data);
-    bikeFrameMesh.upload(data);
+    buildBikeCrankMesh(data);
+    bikeCrankMesh.upload(data);
     data.clear();
-    buildBikeRiderMesh(data);
-    bikeRiderMesh.upload(data);
-    data.clear();
-    buildBikeWheelMesh(data);
-    bikeWheelMesh.upload(data);
+    buildBikePedalMesh(data);
+    bikePedalMesh.upload(data);
   }
+
+  // Swaps the rider's skin for one of the five baked outfits (assets/rider_*.rdr;
+  // see tools/bake_rider.cpp). The bake already bound every vertex of the
+  // authored biker to one of the sixteen rig bones, so this only uploads - the
+  // sixteen bodies and their joints are untouched. If an outfit is missing or
+  // malformed the procedural limbs stand in, so the rider is never invisible.
+  const auto applyRiderOutfit = [&](int outfit) {
+    std::array<MeshData, kRigSegmentCount> riderData;
+    if (!loadRiderOutfit(outfit, riderData)) buildBikeRiderMeshes(riderData);
+    for (int i = 0; i < kRigSegmentCount; ++i) {
+      bikeRiderMeshes[static_cast<size_t>(i)].upload(riderData[static_cast<size_t>(i)]);
+    }
+  };
 
   Bike bike;
   bike.reset(terrain::spawnPoint(), 0.0f);
@@ -1849,12 +2527,38 @@ int runGame(const AppConfig& config) {
   UiState ui;
   ui.mapName = terrain::mapName(terrain::map());
   ui.difficulty = static_cast<int>(tuning::level());
+  ui.graphicsPreset = static_cast<int>(GraphicsPreset::kLow);
+  renderer.setGraphicsPreset(static_cast<GraphicsPreset>(ui.graphicsPreset));
+  ui.riderOutfit = ui::kRiderOutfit;
+  applyRiderOutfit(ui.riderOutfit);
 
   double previousTime = glfwGetTime();
   double accumulator = 0.0;
   float previousImpact = 0.0f;
-  bool wasCrashed = false;
   std::vector<HudPopup> popups;
+
+  // --- Game feel: crash-presentation state --------------------------------
+  // One crash is read once, keyed off the bike's monotonic crash serial, so
+  // the camera, the burst, the foley and the hitstop all come off one record.
+  // Seeded from the live serial so a game started mid-run never replays an
+  // older crash. Bike::reset() deliberately leaves the serial alone.
+  unsigned crashSeen = bike.crashSerial();
+  unsigned jumpSeen = bike.jumpSerial();
+  unsigned susSeen = bike.suspensionSerial();
+  unsigned scrapeSeen = bike.scrapeSerial();
+  bool wasInTunnel = false;
+  bool wasBrakingHard = false;
+  bool freeGateCrossed = false;
+  float tunnelSoundTimer = 0.0f;
+  float stoneSoundTimer = 0.0f;
+  float sprayTimer = 0.0f;
+  // Micro-hitstop countdown, in seconds of real time (see feel::kHitstop*).
+  float hitstopLeft = 0.0f;
+  // The pooled dust/dirt/spark burst: fixed storage, a ring cursor and one
+  // PRNG, so spawning and integrating a burst never touches the heap.
+  std::array<feel::Particle, feel::kParticlePool> particles{};
+  int particleCursor = 0;
+  std::uint32_t particleRng = 0x9e3779b9u;  // fixed seed: a crash fans repeatably
 
   // --- R1: the checkpoint run ----------------------------------------------
   // How many cairns this run has claimed, and the finish hand-off: stage 0 is
@@ -1898,8 +2602,22 @@ int runGame(const AppConfig& config) {
     chase.reset(bike);
     popups.clear();
     previousImpact = 0.0f;
-    wasCrashed = false;
     accumulator = 0.0;
+    // Game feel: a fresh run inherits no crash, no hitstop and no lingering
+    // dust. The serial is re-synced so the next crash is a new one.
+    crashSeen = bike.crashSerial();
+    jumpSeen = bike.jumpSerial();
+    susSeen = bike.suspensionSerial();
+    scrapeSeen = bike.scrapeSerial();
+    wasInTunnel = false;
+    wasBrakingHard = false;
+    freeGateCrossed = false;
+    tunnelSoundTimer = 0.0f;
+    stoneSoundTimer = 0.0f;
+    sprayTimer = 0.0f;
+    hitstopLeft = 0.0f;
+    for (feel::Particle& p : particles) p = feel::Particle{};
+    particleCursor = 0;
     checkpointsPassed = 0;
     finishStage = 0;
     finishTimer = 0.0f;
@@ -1962,6 +2680,14 @@ int runGame(const AppConfig& config) {
       case MenuAction::kDifficultyChanged:
         tuning::setLevel(static_cast<tuning::Level>(ui.difficulty));
         break;
+      case MenuAction::kGraphicsChanged:
+        renderer.setGraphicsPreset(static_cast<GraphicsPreset>(ui.graphicsPreset));
+        break;
+      case MenuAction::kRiderChanged:
+        // Re-skin the rider in place. The sixteen bodies, their joints and the
+        // pose they are in are all untouched - only the meshes drawn onto them.
+        applyRiderOutfit(ui.riderOutfit);
+        break;
       case MenuAction::kNone:
         break;
     }
@@ -2015,16 +2741,144 @@ int runGame(const AppConfig& config) {
     // and so does the finish hand-off while the screen fades.
     if (ui.screen == Screen::kPlaying) {
       if (finishStage == 0) {
+        // (e) In-run R. Bike::step() consumes BikeInput::reset itself - it
+        // calls reset() and returns - so the edge never reached the app and
+        // the camera, HUD, race clock, ghost and accumulator all went stale.
+        // Read the very same edge here, before the step loop, and run the full
+        // restart path so the two cannot diverge. placeAtStart() places the
+        // bike on the trailhead; the step loop then hands the still-set flag
+        // to bike.step(), which places it on the same spot, so they agree.
+        if (input.bikeInput().reset) placeAtStart();
+
         const BikeInput bikeInput = input.bikeInput();
-        accumulator += elapsed;
+
+        // (c) Micro-hitstop: a crash briefly slows the *frame clock*. The dip
+        // scales only the elapsed that drives the accumulator; sim::kFixedDt
+        // is never touched, so every fixed step stays exactly 1/120 s. A
+        // slowdown can only ever ask for *fewer* steps, so it can never hand
+        // the kMaxSteps catch-up a backlog.
+        double simElapsed = elapsed;
+        if (hitstopLeft > 0.0f) {
+          hitstopLeft -= static_cast<float>(elapsed);
+          if (hitstopLeft < 0.0f) hitstopLeft = 0.0f;
+          simElapsed = elapsed * static_cast<double>(feel::kHitstopScale);
+        }
+
+        accumulator += simElapsed;
         int steps = 0;
         while (accumulator >= sim::kFixedDt && steps < sim::kMaxSteps) {
+          const SurfaceType stepSurf =
+              terrain::surfaceAt(bike.position().x, bike.position().z);
+          const bool stepCover =
+              !bike.crashed() &&
+              terrain::underWoodenCover(bike.position().x, bike.position().y,
+                                        bike.position().z);
+          bike.setTunnelCover(stepCover);
+          bike.setRockSurface(stepSurf == SurfaceType::kRock);
+
           bike.step(bikeInput, sim::kFixedDt);
           world.step(sim::kFixedDt);
           accumulator -= sim::kFixedDt;
           ++steps;
         }
         if (steps >= sim::kMaxSteps) accumulator = 0.0;  // drop the backlog, stay real-time
+
+        const SurfaceType liveSurface =
+            bike.crashed() ? bike.lastCrashEvent().surface
+                           : terrain::surfaceAt(bike.position().x, bike.position().z);
+        const bool inTunnelNow =
+            !bike.crashed() &&
+            terrain::underWoodenCover(bike.position().x, bike.position().y,
+                                      bike.position().z);
+
+        if (tunnelSoundTimer > 0.0f) tunnelSoundTimer = std::max(0.0f, tunnelSoundTimer - frameDt);
+        if (stoneSoundTimer > 0.0f) stoneSoundTimer = std::max(0.0f, stoneSoundTimer - frameDt);
+        if (sprayTimer > 0.0f) sprayTimer = std::max(0.0f, sprayTimer - frameDt);
+
+        // --- Jump launch pop (jump1..5.ogg + launch dust) -----------------
+        if (bike.jumpSerial() != jumpSeen) {
+          jumpSeen = bike.jumpSerial();
+          const float popStrength = math::clamp01(0.55f + 0.45f * (bike.speed() / 16.0f));
+          audio.play(Sfx::kJumpLaunch, popStrength);
+          const glm::vec3 dustOrigin =
+              bike.wheel(0).grounded ? bike.wheel(0).contactPoint
+                                     : bike.position() - glm::vec3(0.0f, 0.85f, 0.0f);
+          feel::spawnTrailSpray(particles, particleCursor, dustOrigin,
+                                glm::vec3(0.0f, 1.0f, 0.0f),
+                                feel::surfaceDustColor(liveSurface), 14, 2.4f, 0.75f,
+                                false, particleRng);
+        }
+
+        // --- Hydraulic suspension strokes (suspension.ogg & suspension2.ogg)
+        if (bike.suspensionSerial() != susSeen) {
+          susSeen = bike.suspensionSerial();
+          audio.play(Sfx::kSpring,
+                     math::clamp(0.42f + 0.58f * bike.lastSuspensionStroke(), 0.35f, 1.0f));
+        }
+
+        // --- Glancing obstacle scrape (touchingsmtwhiledriving.ogg + sparks)
+        if (bike.scrapeSerial() != scrapeSeen) {
+          scrapeSeen = bike.scrapeSerial();
+          const float str = bike.lastScrapeStrength();
+          audio.play(Sfx::kObstacleScrape, math::clamp(0.48f + 0.52f * str, 0.40f, 1.0f));
+          chase.addShake(bike.lastScrapeNormal(), 0.04f + 0.06f * str, 0.16f);
+          feel::spawnTrailSpray(particles, particleCursor, bike.lastScrapePoint(),
+                                bike.lastScrapeNormal() + glm::vec3(0.0f, 0.4f, 0.0f),
+                                glm::vec3(0.52f, 0.44f, 0.34f), 18, 3.4f, 0.68f, true,
+                                particleRng);
+        }
+
+        // --- Wooden tunnels / covered bridges (passingtrough 1 & 2) -------
+        if (inTunnelNow && bike.speed() > 1.4f &&
+            (!wasInTunnel || tunnelSoundTimer <= 0.0f)) {
+          audio.play(Sfx::kTunnelPass,
+                     math::clamp(0.60f + 0.40f * (bike.speed() / 18.0f), 0.55f, 1.0f));
+          tunnelSoundTimer = 1.65f;
+        }
+        wasInTunnel = inTunnelNow;
+
+        // --- Braking transient + skid dust, gravel pebbles & stone chatter -
+        const bool brakingHard =
+            !bike.crashed() && !bike.airborne() && bike.brakingFactor() > 0.55f &&
+            bike.speed() > 3.5f;
+        if (brakingHard && !wasBrakingHard) {
+          audio.play(Sfx::kBrakeSkid,
+                     math::clamp01(bike.brakingFactor() * (bike.speed() / 12.0f)));
+        }
+        wasBrakingHard = brakingHard;
+
+        if (!bike.crashed() && !bike.airborne() &&
+            ((liveSurface == SurfaceType::kRock && bike.speed() > 4.2f) ||
+             (bike.maxSuspensionTravelRate() > 2.6f && bike.speed() > 5.0f)) &&
+            stoneSoundTimer <= 0.0f) {
+          audio.play(Sfx::kStairsStones,
+                     math::clamp(0.52f + 0.48f * (bike.speed() / 16.0f), 0.50f, 1.0f));
+          stoneSoundTimer = 0.85f;
+        }
+
+        if (!bike.crashed() && !bike.airborne() && sprayTimer <= 0.0f) {
+          const glm::vec3 rearPatch =
+              bike.wheel(0).grounded ? bike.wheel(0).contactPoint
+                                     : bike.position() - glm::vec3(0.0f, 0.9f, 0.0f);
+          const glm::vec3 roosterDir =
+              glm::normalize(-bike.forward() * 0.7f + glm::vec3(0.0f, 0.85f, 0.0f));
+          if (brakingHard) {
+            feel::spawnTrailSpray(particles, particleCursor, rearPatch, roosterDir,
+                                  feel::surfaceDustColor(liveSurface), 6, 2.6f, 0.75f,
+                                  false, particleRng);
+            sprayTimer = 0.035f;
+          } else if (liveSurface == SurfaceType::kGravel && bike.speed() > 4.0f) {
+            feel::spawnTrailSpray(particles, particleCursor, rearPatch, roosterDir,
+                                  feel::surfaceDustColor(SurfaceType::kGravel), 4, 2.1f,
+                                  0.52f, false, particleRng);
+            sprayTimer = 0.055f;
+          } else if (liveSurface == SurfaceType::kRock && bike.speed() > 5.0f) {
+            feel::spawnTrailSpray(particles, particleCursor, rearPatch, roosterDir,
+                                  feel::surfaceDustColor(SurfaceType::kRock), 3, 2.2f,
+                                  0.48f, false, particleRng);
+            sprayTimer = 0.065f;
+          }
+        }
 
         // --- R2: the run clock and the ghost recording --------------------
         // The clock counts simulated time, not wall time, so a stall cannot
@@ -2039,22 +2893,73 @@ int runGame(const AppConfig& config) {
           }
         }
 
-        // --- Feedback -----------------------------------------------------
+        // --- Feedback: the landing thud (not a crash) --------------------
+        // A landing is a run of loads on the legs, so it keys off the bike's
+        // reported closing speed and only fires when that reading has moved.
         const float impact = bike.lastLandingImpact();
-        if (impact > 3.0f && std::abs(impact - previousImpact) > 0.25f) {
-          chase.addShake(math::clamp(impact / 26.0f, 0.0f, 0.8f));
-          const float hit = math::clamp01(impact / 14.0f);
-          audio.play(impact > 8.0f ? Sfx::kLandingHard : Sfx::kLandingSoft, hit);
-          if (impact > 6.0f) audio.play(Sfx::kSpring, hit);
+        if (impact > feel::kLandingThudMin &&
+            std::abs(impact - previousImpact) > feel::kLandingThudEdge) {
+          chase.addShake(math::clamp(impact / feel::kLandingShakeScale, 0.0f, 0.8f));
+          const float hit = math::clamp01(impact / feel::kLandingHardRef);
+          audio.play(impact > feel::kLandingFoleyHard ? Sfx::kLandingHard
+                                                      : Sfx::kLandingSoft,
+                     hit);
+          if (impact > feel::kLandingSpringMin) audio.play(Sfx::kSpring, hit);
+          const SurfaceType landSurf =
+              terrain::surfaceAt(bike.position().x, bike.position().z);
+          for (int w = 0; w < 2; ++w) {
+            if (bike.wheel(w).grounded) {
+              feel::spawnTrailSpray(particles, particleCursor, bike.wheel(w).contactPoint,
+                                    bike.wheel(w).contactNormal,
+                                    feel::surfaceDustColor(landSurf), 10,
+                                    1.8f + 2.0f * hit, 0.80f, false, particleRng);
+            }
+          }
         }
         previousImpact = impact;
 
-        // A crash is one big hit, not a run of small ones.
-        if (bike.crashed() && !wasCrashed) {
-          chase.addShake(0.9f);
+        // --- (a) The crash: one record, read once -------------------------
+        // Bike::crashSerial() bumps exactly once per crash and lastCrashEvent()
+        // is valid while crashed(), so every reaction below - the shove, the
+        // burst, the foley and the hitstop - is driven from that one record
+        // instead of each system re-deriving its own edge and its own impact.
+        if (bike.crashSerial() != crashSeen) {
+          crashSeen = bike.crashSerial();
+          const CrashEvent& crash = bike.lastCrashEvent();
+
+          // Directional shove: the eye is thrown along the flat heading of the
+          // impact. -bikeLinearVelocity is where the bike was travelling;
+          // contactNormal is where the surface pushed back. Blended so a
+          // head-on wall and a glancing slide both read.
+          glm::vec3 dir(-crash.bikeLinearVelocity.x, 0.0f, -crash.bikeLinearVelocity.z);
+          dir += glm::vec3(crash.contactNormal.x, 0.0f, crash.contactNormal.z);
+          if (glm::dot(dir, dir) > 1e-6f) dir = glm::normalize(dir);
+
+          // Magnitude: the stronger of force and speed, each normalised, then
+          // clamped to the authored band. Modest on purpose - the shove reports
+          // the hit, it never stands in for a physics fix.
+          const float byForce = crash.impactForce / feel::kShakeForceForFull;
+          const float bySpeed = crash.impactSpeed / feel::kShakeSpeedForFull;
+          const float magnitude = math::clamp(std::max(byForce, bySpeed),
+                                              feel::kShakeMin, feel::kShakeMax);
+          chase.addShake(dir, magnitude, feel::kShakeDuration);
+
+          // Dust/dirt/spark burst, coloured by the surface the crash found,
+          // thrown off the contact point along its normal and carried along by
+          // the bike's own horizontal motion.
+          const glm::vec3 carry(crash.bikeLinearVelocity.x, 0.0f,
+                                crash.bikeLinearVelocity.z);
+          const int burstCount = std::max(
+              16, static_cast<int>(static_cast<float>(feel::kCrashBurstCount) *
+                                   renderer.particleScale()));
+          feel::spawnBurst(particles, particleCursor, crash.contactPoint,
+                           crash.contactNormal, carry,
+                           feel::surfaceDustColor(crash.surface),
+                           burstCount, particleRng);
+
           audio.play(Sfx::kCrash, 1.0f);
+          hitstopLeft = feel::kHitstopSeconds;
         }
-        wasCrashed = bike.crashed();
 
         // --- R1/R2: the gate, the cairns and the finish -------------------
         // Measured on the ground plane; both zones are wide enough that a
@@ -2071,6 +2976,12 @@ int runGame(const AppConfig& config) {
               race.started = true;
               race.clock = 0.0;
               race.record.clear();
+              audio.play(Sfx::kGatePass, 0.90f);
+              bike.triggerGatePass();
+              feel::spawnTrailSpray(particles, particleCursor, bike.position(),
+                                    glm::vec3(0.0f, 1.0f, 0.0f),
+                                    glm::vec3(0.92f, 0.72f, 0.26f), 14, 2.5f, 0.70f,
+                                    false, particleRng);
             }
           }
           if (!bike.crashed()) {
@@ -2079,20 +2990,27 @@ int runGame(const AppConfig& config) {
               const float gap =
                   glm::distance(at, glm::vec2(cairn.position.x, cairn.position.z));
               if (gap <= track::kCaptureRadius) {
-                // Claim it: a crash now returns here, and the chime says so.
+                // Claim it: a crash now returns here, and the chime + prolaz say so.
                 bike.setRespawnPoint(cairn.position, cairn.yaw);
                 ++checkpointsPassed;
-                // A split falls out of the claim: which cairn, and the clock.
                 race.splitIndex = checkpointsPassed;
                 race.splitTime = race.clock;
                 race.splitFlash = track::kSplitFlashSeconds;
                 audio.play(Sfx::kCheckpoint, 1.0f);
+                audio.play(Sfx::kGatePass, 0.95f);
+                bike.triggerGatePass();
+                feel::spawnTrailSpray(particles, particleCursor, cairn.position + glm::vec3(0.0f, 1.2f, 0.0f),
+                                      glm::vec3(0.0f, 1.0f, 0.0f),
+                                      glm::vec3(0.95f, 0.74f, 0.28f), 18, 2.8f, 0.75f,
+                                      false, particleRng);
               }
             } else {
               const float gap = glm::distance(
                   at, glm::vec2(route.finish.position.x, route.finish.position.z));
               if (gap <= track::kFinishRadius) {
                 audio.play(Sfx::kCheckpoint, 1.0f);
+                audio.play(Sfx::kGatePass, 1.0f);
+                bike.triggerGatePass();
                 race.finishTime = race.clock;
                 race.justFinished = true;
                 // A new session best takes over as this map's ghost.
@@ -2106,6 +3024,15 @@ int runGame(const AppConfig& config) {
                 finishTimer = 0.0f;
               }
             }
+          }
+        } else if (!freeGateCrossed && !bike.crashed()) {
+          // Free-ride Playground start roll-out: trigger prolaz once when leaving the pad.
+          const glm::vec3 spawn = terrain::spawnPoint();
+          const glm::vec2 at(bike.position().x, bike.position().z);
+          if (glm::distance(at, glm::vec2(spawn.x, spawn.z)) > track::kStartGateRadius) {
+            freeGateCrossed = true;
+            audio.play(Sfx::kGatePass, 0.85f);
+            bike.triggerGatePass();
           }
         }
 
@@ -2155,8 +3082,33 @@ int runGame(const AppConfig& config) {
       sound.speedMax = bike::kMaxSpeed;
       sound.grounded = !bike.airborne();
       sound.tucked = bike.tucked();
+      // (f) The bike exposes no pedalling flag, so it is derived from cadence:
+      // any cadence above the floor counts as driving the cranks.
+      sound.pedaling = bike.pedalRPM() > feel::kPedalRpmFloor;
+      sound.pedalRPM = bike.pedalRPM();
+      sound.braking = bike.brakingFactor();
+      sound.airTime = bike.airTime();
+      const SurfaceType audioSurf =
+          bike.crashed() ? bike.lastCrashEvent().surface
+                         : terrain::surfaceAt(bike.position().x, bike.position().z);
+      sound.surface = static_cast<int>(audioSurf);
+      sound.wallride = !bike.crashed() && !bike.airborne() &&
+                       audioSurf == SurfaceType::kWood &&
+                       terrain::normal(bike.position().x, bike.position().z).y < 0.88f;
     }
     audio.update(sound);
+
+    // (f) Ragdoll bone impacts: World::step() refills this list every sim step;
+    // the audio layer drains it here and the world then drops it, so each
+    // impact is heard once and only once. `limb` is a RigSegment index (see
+    // LimbImpact); playBoneImpact() picks the material off it.
+    for (const physics::LimbImpact& hit : world.ragdollImpacts()) {
+      audio.playBoneImpact(hit.limb, hit.speed);
+    }
+    world.clearRagdollImpacts();
+
+    // --- Game feel: advance the dust burst on the render clock only ------
+    feel::integrateParticles(particles, frameDt);
 
     chase.update(bike, frameDt);
 
@@ -2168,33 +3120,97 @@ int runGame(const AppConfig& config) {
     renderer.setViewport(framebufferWidth, framebufferHeight);
 
     const glm::mat4 bikeModel = bikeFrameMatrix(bike);
-    const glm::mat4 riderModel = bikeRiderMatrix(bike);
+    const glm::mat4 steerModel = bikeSteerMatrix(bike);
+    const glm::mat4 forkLowerModel = bikeForkLowerMatrix(bike);
+    const glm::mat4 swingarmModel = bikeSwingarmMatrix(bike);
+    const glm::mat4 crankModel = crankMatrixFor(bikeModel, bike.crankAngle());
+    const glm::mat4 leftPedalModel = pedalMatrixFor(bikeModel, bike.crankAngle(), 1.0f);
+    const glm::mat4 rightPedalModel = pedalMatrixFor(bikeModel, bike.crankAngle(), -1.0f);
     const glm::mat4 rearWheelModel = bikeWheelMatrix(bike, 0);
     const glm::mat4 frontWheelModel = bikeWheelMatrix(bike, 1);
+    // The rider's sixteen world matrices: the riding IK pose while on the bike,
+    // or the physics pose once a crash has thrown the limbs clear.
+    std::array<glm::mat4, kRigSegmentCount> riderModels;
+    bikeRiderMatrices(bike, riderModels);
     const glm::mat4 identity(1.0f);
     const float riderAlpha = bike.crashAlpha();
 
-    renderer.beginShadowPass(bike.position());
-    renderer.drawShadowCaster(terrainMesh, identity);
-    renderer.drawShadowCaster(sceneryMesh, identity);
-    renderer.drawShadowCaster(checkpointMesh, identity);
-    renderer.drawShadowCaster(bikeFrameMesh, bikeModel);
-    renderer.drawShadowCaster(bikeWheelMesh, rearWheelModel);
-    renderer.drawShadowCaster(bikeWheelMesh, frontWheelModel);
-    // Once the fade starts the bike is on its way out, so its shadow goes with it.
-    if (riderAlpha >= 1.0f) renderer.drawShadowCaster(bikeRiderMesh, riderModel);
-    renderer.endShadowPass();
+    if (renderer.shadowsEnabled()) {
+      renderer.beginShadowPass(bike.position());
+      renderer.drawShadowCaster(terrainMesh, identity);
+      renderer.drawShadowCaster(sceneryMesh, identity);
+      renderer.drawShadowCaster(checkpointMesh, identity);
+      renderer.drawShadowCaster(tunnelMesh, identity);
+      renderer.drawShadowCaster(bikeFrameMesh, bikeModel);
+      renderer.drawShadowCaster(bikeSteerMesh, steerModel);
+      if (!usingEnduroMtb) {
+        renderer.drawShadowCaster(bikeForkLowerMesh, forkLowerModel);
+        renderer.drawShadowCaster(bikeSwingarmMesh, swingarmModel);
+      }
+      renderer.drawShadowCaster(bikeCrankMesh, crankModel);
+      renderer.drawShadowCaster(bikePedalMesh, leftPedalModel);
+      renderer.drawShadowCaster(bikePedalMesh, rightPedalModel);
+      renderer.drawShadowCaster(bikeRearWheelMesh, rearWheelModel);
+      renderer.drawShadowCaster(bikeFrontWheelMesh, frontWheelModel);
+      // Once the fade starts the bike is on its way out, so its shadow goes with it.
+      if (riderAlpha >= 1.0f) {
+        for (int i = 0; i < kRigSegmentCount; ++i) {
+          renderer.drawShadowCaster(bikeRiderMeshes[static_cast<size_t>(i)],
+                                    riderModels[static_cast<size_t>(i)]);
+        }
+      }
+      renderer.endShadowPass();
+    }
 
     const float aspect =
         static_cast<float>(framebufferWidth) / static_cast<float>(framebufferHeight);
-    renderer.beginFrame(chase.view(aspect));
+    // Captured once: the billboard burst below is built from the exact same
+    // view the world is drawn with, so the quads always face the eye.
+    const CameraView cameraView = chase.view(aspect);
+    renderer.beginFrame(cameraView);
     renderer.drawMesh(terrainMesh, identity);
     renderer.drawMesh(sceneryMesh, identity);
     renderer.drawMesh(checkpointMesh, identity);
-    renderer.drawMesh(bikeFrameMesh, bikeModel, riderAlpha);
-    renderer.drawMesh(bikeRiderMesh, riderModel, riderAlpha);
-    renderer.drawMesh(bikeWheelMesh, rearWheelModel, riderAlpha);
-    renderer.drawMesh(bikeWheelMesh, frontWheelModel, riderAlpha);
+    renderer.drawMesh(tunnelMesh, identity);
+    renderer.drawMesh(bikeFrameMesh, bikeModel, riderAlpha, 0.34f, 68.0f, 0.25f);
+    renderer.drawMesh(bikeSteerMesh, steerModel, riderAlpha, 0.38f, 72.0f, 0.25f);
+    if (!usingEnduroMtb) {
+      renderer.drawMesh(bikeForkLowerMesh, forkLowerModel, riderAlpha, 0.22f, 36.0f);
+      renderer.drawMesh(bikeSwingarmMesh, swingarmModel, riderAlpha, 0.26f, 44.0f);
+    }
+    renderer.drawMesh(bikeCrankMesh, crankModel, riderAlpha);
+    renderer.drawMesh(bikePedalMesh, leftPedalModel, riderAlpha);
+    renderer.drawMesh(bikePedalMesh, rightPedalModel, riderAlpha);
+    // The rider's finish, one specular/gloss pair per rig bone - the finest
+    // grain the skin has, since the bake writes exactly one mesh per bone. The
+    // order is the rig contract from rider_data.hpp: pelvis, chest, neck, head,
+    // then the L and R arms (upper, fore, hand), then the L and R legs (thigh,
+    // shin, foot). The helmet gets a tight wet highlight, the jersey and pants
+    // stay matte cloth, skin keeps a soft sheen and the gloves a light one.
+    static constexpr std::array<float, kRigSegmentCount> kRiderSpecular = {
+        0.12f, 0.10f, 0.20f, 0.48f,  // pelvis, chest, neck, head
+        0.10f, 0.20f, 0.26f,         // upper/fore/hand  (left)
+        0.10f, 0.20f, 0.26f,         // upper/fore/hand  (right)
+        0.09f, 0.09f, 0.18f,         // thigh/shin/foot  (left)
+        0.09f, 0.09f, 0.18f,         // thigh/shin/foot  (right)
+    };
+    static constexpr std::array<float, kRigSegmentCount> kRiderGloss = {
+        22.0f, 18.0f, 30.0f, 140.0f,
+        18.0f, 30.0f, 44.0f,
+        18.0f, 30.0f, 44.0f,
+        14.0f, 14.0f, 40.0f,
+        14.0f, 14.0f, 40.0f,
+    };
+    // A single, modest silhouette light for the whole rider: enough to pop him
+    // off the hillside, never enough to read as a glow.
+    static constexpr float kRiderRim = 0.55f;
+    for (int i = 0; i < kRigSegmentCount; ++i) {
+      const size_t bone = static_cast<size_t>(i);
+      renderer.drawMesh(bikeRiderMeshes[bone], riderModels[bone], riderAlpha,
+                        kRiderSpecular[bone], kRiderGloss[bone], kRiderRim);
+    }
+    renderer.drawMesh(bikeRearWheelMesh, rearWheelModel, riderAlpha, 0.22f, 42.0f);
+    renderer.drawMesh(bikeFrontWheelMesh, frontWheelModel, riderAlpha, 0.22f, 42.0f);
     // The ghost: a translucent replay of this map's best run, posed from the
     // same meshes as the live bike so it reads as another rider on the line.
     if (ui.screen == Screen::kPlaying && ghostVisible) {
@@ -2205,14 +3221,41 @@ int runGame(const AppConfig& config) {
           glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -anchor, 0.0f)) *
           glm::scale(glm::mat4(1.0f), glm::vec3(bike::kModelScale)) *
           glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, anchor, 0.0f));
+      // The ghost only records a pose, so it rides in a neutral cranks-forward
+      // stance; the same skeleton still poses it, limb for limb.
+      const PedalPayload ghostPedal;
+      std::array<glm::mat4, kRigSegmentCount> ghostRider;
+      riderMatricesFor(ghostModel, ghostPedal, ghostRider);
       renderer.drawMesh(bikeFrameMesh, ghostModel, 0.40f);
-      renderer.drawMesh(bikeRiderMesh, ghostModel, 0.40f);
-      renderer.drawMesh(bikeWheelMesh,
+      renderer.drawMesh(bikeSteerMesh, bikeSteerMatrixFor(ghostModel, 0.0f), 0.40f);
+      if (!usingEnduroMtb) {
+        renderer.drawMesh(bikeForkLowerMesh,
+                          bikeForkLowerMatrixFor(ghostModel, bike.wheelAxleLocal(1), 0.0f),
+                          0.40f);
+        renderer.drawMesh(bikeSwingarmMesh,
+                          bikeSwingarmMatrixFor(ghostModel, bike.wheelAxleLocal(0)), 0.40f);
+      }
+      renderer.drawMesh(bikeCrankMesh, crankMatrixFor(ghostModel, 0.0f), 0.40f);
+      renderer.drawMesh(bikePedalMesh, pedalMatrixFor(ghostModel, 0.0f, 1.0f), 0.40f);
+      renderer.drawMesh(bikePedalMesh, pedalMatrixFor(ghostModel, 0.0f, -1.0f), 0.40f);
+      for (int i = 0; i < kRigSegmentCount; ++i) {
+        renderer.drawMesh(bikeRiderMeshes[static_cast<size_t>(i)],
+                          ghostRider[static_cast<size_t>(i)], 0.40f);
+      }
+      renderer.drawMesh(bikeRearWheelMesh,
                         ghostModel * glm::translate(glm::mat4(1.0f), bike.wheelAxleLocal(0)),
                         0.40f);
-      renderer.drawMesh(bikeWheelMesh,
+      renderer.drawMesh(bikeFrontWheelMesh,
                         ghostModel * glm::translate(glm::mat4(1.0f), bike.wheelAxleLocal(1)),
                         0.40f);
+    }
+
+    // Game feel: the dust/dirt/spark burst, rebuilt from the fixed pool each
+    // frame as camera-facing billboards and drawn last so it sits over the
+    // wreck. No shadow caster: it is a transient puff, not a solid.
+    if (feel::buildParticleMesh(particles, cameraView, particleData) > 0) {
+      particleMesh.upload(particleData, /*dynamic=*/true);
+      renderer.drawMesh(particleMesh, identity);
     }
     renderer.endFrame();
 
@@ -2270,9 +3313,17 @@ int runGame(const AppConfig& config) {
   }
 
   // Release every GL object while the context is still current.
-  bikeWheelMesh.destroy();
-  bikeRiderMesh.destroy();
+  particleMesh.destroy();
+  bikeFrontWheelMesh.destroy();
+  bikeRearWheelMesh.destroy();
+  bikePedalMesh.destroy();
+  bikeCrankMesh.destroy();
+  for (Mesh& mesh : bikeRiderMeshes) mesh.destroy();
+  bikeSwingarmMesh.destroy();
+  bikeForkLowerMesh.destroy();
+  bikeSteerMesh.destroy();
   bikeFrameMesh.destroy();
+  tunnelMesh.destroy();
   checkpointMesh.destroy();
   sceneryMesh.destroy();
   terrainMesh.destroy();

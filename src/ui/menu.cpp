@@ -4,11 +4,13 @@
 #include <cmath>
 #include <string>
 
+#include "bike/rider_blob.hpp"
 #include "core/config.hpp"
 #include "core/math_utils.hpp"
 #include "core/tuning.hpp"
 #include "input/input.hpp"
 #include "render/hud.hpp"
+#include "render/renderer.hpp"
 
 namespace trails {
 namespace {
@@ -35,9 +37,26 @@ struct SettingRow {
 };
 constexpr SettingRow kSettingRows[] = {
     {"MASTER VOLUME", true}, {"EFFECTS VOLUME", true}, {"AMBIENT VOLUME", true},
-    {"DIFFICULTY", true},    {"VSYNC", true},          {"BACK", false},
+    {"DIFFICULTY", true},    {"GRAPHICS", true},       {"VSYNC", true},
+    {"RIDER", true},         {"BACK", false},
 };
-constexpr int kSettingCount = 6;
+constexpr int kSettingCount = 8;
+constexpr int kGraphicsRow = 4;
+constexpr int kVsyncRow = 5;
+constexpr int kRiderRow = 6;
+
+// The five baked outfits (assets/rider_0*.rdr), named after the models they came
+// from. Spelled out here rather than in the baked files: the blob is geometry,
+// and the menu is the only thing that needs a human-readable label. The font has
+// no comma or percent, so the names stay plain.
+constexpr const char* kRiderNames[riderblob::kOutfitCount] = {
+    "TRAILS", "STUNTZ", "ENDURO", "SENDIT", "FREERIDE"};
+
+std::string riderName(int outfit) {
+  const int count = riderblob::kOutfitCount;
+  const int index = ((outfit % count) + count) % count;
+  return kRiderNames[index];
+}
 
 constexpr glm::vec4 kInkDim(0.012f, 0.020f, 0.028f, 0.78f);
 constexpr glm::vec4 kInkPanel(0.035f, 0.052f, 0.060f, 0.94f);
@@ -65,8 +84,12 @@ std::string settingValueText(const UiState& ui, int row) {
       return tenths(ui.volumes[2]);
     case 3:
       return tuning::label(static_cast<tuning::Level>(ui.difficulty));
-    case 4:
+    case kGraphicsRow:
+      return graphicsPresetLabel(static_cast<GraphicsPreset>(ui.graphicsPreset));
+    case kVsyncRow:
       return ui.vsync ? "ON" : "OFF";
+    case kRiderRow:
+      return riderName(ui.riderOutfit);
     default:
       return std::string();
   }
@@ -97,6 +120,15 @@ void angularPanel(Hud& hud, float x, float y, float width, float height,
 }
 
 void drawBrandMark(Hud& hud, float x, float y, float width, float height) {
+  if (hud.hasLogo()) {
+    const float size = std::min(width, height);
+    const float lx = x + (width - size) * 0.5f;
+    const float ly = y + (height - size) * 0.5f;
+    const float border = std::max(1.5f, size * 0.045f);
+    hud.rect(lx - border, ly - border, size + border * 2.0f, size + border * 2.0f, kInkAccent);
+    hud.logo(lx, ly, size, size, 1.0f);
+    return;
+  }
   const float base = y + height;
   hud.circle(x + width * 0.77f, y + height * 0.22f, height * 0.16f, kInkAccent);
   hud.triangle(x, base, x + width * 0.38f, y + height * 0.14f,
@@ -106,6 +138,32 @@ void drawBrandMark(Hud& hud, float x, float y, float width, float height) {
   hud.triangle(x + width * 0.25f, base - height * 0.21f,
                x + width * 0.39f, y + height * 0.52f,
                x + width * 0.53f, base - height * 0.21f, kInkPanel);
+}
+
+/** Framed showcase card for the TRAILS canyon jump artwork on Main Menu & Loading. */
+void drawLogoShowcase(Hud& hud, float cx, float cy, float size) {
+  if (!hud.hasLogo()) {
+    drawBrandMark(hud, cx - size * 0.5f, cy - size * 0.5f, size, size);
+    return;
+  }
+  const float x = cx - size * 0.5f;
+  const float y = cy - size * 0.5f;
+  const float frame = std::max(3.0f, size * 0.032f);
+  const float accent = std::max(2.0f, size * 0.014f);
+  hud.rect(x - frame - accent, y - frame - accent,
+           size + (frame + accent) * 2.0f, size + (frame + accent) * 2.0f, kInkGoldDim);
+  hud.rect(x - frame, y - frame, size + frame * 2.0f, size + frame * 2.0f, kInkPanel);
+  hud.logo(x, y, size, size, 1.0f);
+  // Crisp gold corner brackets so the photo integrates into the analog-gauge HUD motif.
+  const float corner = size * 0.12f;
+  hud.rect(x - frame, y - frame, corner, accent, kInkAccent);
+  hud.rect(x - frame, y - frame, accent, corner, kInkAccent);
+  hud.rect(x + size + frame - corner, y - frame, corner, accent, kInkAccent);
+  hud.rect(x + size + frame - accent, y - frame, accent, corner, kInkAccent);
+  hud.rect(x - frame, y + size + frame - accent, corner, accent, kInkAccent);
+  hud.rect(x - frame, y + size + frame - corner, accent, corner, kInkAccent);
+  hud.rect(x + size + frame - corner, y + size + frame - accent, corner, accent, kInkAccent);
+  hud.rect(x + size + frame - accent, y + size + frame - corner, accent, corner, kInkAccent);
 }
 
 void drawSectionLabel(Hud& hud, float x, float y, float scale, const char* label) {
@@ -168,22 +226,24 @@ struct DialMenu {
   const char* tag;      // small accent tag, top right
   const char* noteA;    // first caption line under the dial (may be empty)
   const char* noteB;    // second caption line (may be empty)
+  bool showShowcase = false;  // Main Menu features the full framed TRAILS artwork card
 };
 
 /**
- * The redesigned menu: the list on the left as plain rows, a large analog dial
- * on the right whose needle sweeps with the highlight and whose hub carries the
- * item's number. Simpler than the old card layout and built from the same
- * instrument as the HUD speedometer, so the two read as one machine.
+ * The redesigned menu: the list on the left as plain rows, an optional framed
+ * hero logo card in the middle on the main screen, and a large analog dial on
+ * the right whose needle sweeps with the highlight and whose hub carries the
+ * item's number.
  */
 void drawDialMenu(Hud& hud, float w, float h, float scale, bool gamepad,
                   const DialMenu& menu) {
   const float textScale = scale + 1.0f;
   const float hintScale = std::max(2.0f, scale - 1.0f);
 
-  // Brand line across the top, then a rule with an accent head.
-  drawBrandMark(hud, w * 0.06f, h * 0.065f, w * 0.052f, h * 0.058f);
-  hud.text(w * 0.128f, h * 0.082f, textScale, kInkWhite, "TRAILS", false);
+  // Brand line across the top, with the app icon badge beside TRAILS.
+  const float badgeSize = h * 0.082f;
+  drawBrandMark(hud, w * 0.06f, h * 0.048f, badgeSize, badgeSize);
+  hud.text(w * 0.06f + badgeSize + w * 0.016f, h * 0.078f, textScale, kInkWhite, "TRAILS", false);
   hud.text(w - w * 0.06f - Hud::textWidth(hintScale, menu.tag), h * 0.095f, hintScale,
            kInkAccent, menu.tag, false);
   hud.rect(w * 0.06f, h * 0.175f, w * 0.88f, 1.5f, kInkMuted);
@@ -191,24 +251,31 @@ void drawDialMenu(Hud& hud, float w, float h, float scale, bool gamepad,
   drawSectionLabel(hud, w * 0.06f, h * 0.215f, hintScale, menu.heading);
 
   // Left: the list. Plain rows; the highlight is a quiet bar, not a filled panel.
-  const float listX = w * 0.10f;
+  const float listX = menu.showShowcase ? w * 0.08f : w * 0.10f;
+  const float listW = menu.showShowcase ? w * 0.27f : w * 0.30f;
   const float listY = h * 0.35f;
   const float rowH = h * 0.092f;
   for (int i = 0; i < menu.count; ++i) {
     const float y = listY + static_cast<float>(i) * rowH;
     const bool sel = i == menu.selected;
     if (sel) {
-      hud.rect(listX - w * 0.018f, y - h * 0.012f, w * 0.30f, rowH * 0.82f,
+      hud.rect(listX - w * 0.018f, y - h * 0.012f, listW, rowH * 0.82f,
                glm::vec4(0.10f, 0.15f, 0.16f, 0.82f));
       hud.rect(listX - w * 0.018f, y - h * 0.012f, w * 0.0032f, rowH * 0.82f, kInkAccent);
     }
     hud.text(listX, y, textScale, sel ? kInkWhite : kInkGrey, menu.items[i], false);
   }
 
+  // Centre (Main Menu): framed TRAILS canyon-jump hero photo card.
+  if (menu.showShowcase) {
+    const float heroSize = std::min(w * 0.22f, h * 0.38f);
+    drawLogoShowcase(hud, w * 0.515f, h * 0.54f, heroSize);
+  }
+
   // Right: the dial. The needle sweeps with the selection, the hub carries the
   // item's number - a car-dashboard read on the HUD's own instrument.
-  const float radius = std::min(w, h) * 0.155f;
-  const float cx = w * 0.70f;
+  const float radius = std::min(w, h) * (menu.showShowcase ? 0.142f : 0.155f);
+  const float cx = menu.showShowcase ? w * 0.785f : w * 0.70f;
   const float cy = h * 0.46f;
   const float needle = menu.count > 1
                            ? static_cast<float>(menu.selected) /
@@ -339,9 +406,23 @@ MenuAction handleMenuInput(UiState& ui, const MenuNav& nav) {
         ui.difficulty = static_cast<int>(next);
         return MenuAction::kDifficultyChanged;
       }
-      if (row == 4) {
+      if (row == kGraphicsRow) {
+        const int count = static_cast<int>(GraphicsPreset::kCount);
+        const int next = ((ui.graphicsPreset + step) % count + count) % count;
+        if (next == ui.graphicsPreset) return MenuAction::kNone;
+        ui.graphicsPreset = next;
+        return MenuAction::kGraphicsChanged;
+      }
+      if (row == kVsyncRow) {
         ui.vsync = !ui.vsync;
         return MenuAction::kVsyncChanged;
+      }
+      if (row == kRiderRow) {
+        const int count = riderblob::kOutfitCount;
+        const int next = ((ui.riderOutfit + step) % count + count) % count;
+        if (next == ui.riderOutfit) return MenuAction::kNone;
+        ui.riderOutfit = next;
+        return MenuAction::kRiderChanged;
       }
       return MenuAction::kNone;
     }
@@ -378,8 +459,8 @@ void drawMenu(Hud& hud, const UiState& ui, int width, int height) {
       noteA = "END THIS SESSION";
       noteB = "RIDE AGAIN SOON";
     }
-    const DialMenu menu{kMainItems,   kMainCount, ui.mainIndex, "CHOOSE YOUR RIDE",
-                        "DOWNHILL MTB", noteA,      noteB};
+    const DialMenu menu{kMainItems,    kMainCount, ui.mainIndex, "CHOOSE YOUR RIDE",
+                        "DOWNHILL MTB", noteA,      noteB,        true};
     drawDialMenu(hud, w, h, scale, ui.gamepad, menu);
   } else if (ui.screen == Screen::kSettings) {
     const float panelX = w * 0.14f;
@@ -400,16 +481,24 @@ void drawMenu(Hud& hud, const UiState& ui, int width, int height) {
         frac = ui.volumes[ui.settingsIndex];
       } else if (ui.settingsIndex == 3) {
         frac = static_cast<float>(ui.difficulty) / 2.0f;
-      } else if (ui.settingsIndex == 4) {
+      } else if (ui.settingsIndex == kGraphicsRow) {
+        frac = static_cast<float>(ui.graphicsPreset) /
+               static_cast<float>(static_cast<int>(GraphicsPreset::kCount) - 1);
+      } else if (ui.settingsIndex == kVsyncRow) {
         frac = ui.vsync ? 1.0f : 0.0f;
+      } else if (ui.settingsIndex == kRiderRow) {
+        const float last = static_cast<float>(riderblob::kOutfitCount - 1);
+        const int clamped = std::max(0, std::min(ui.riderOutfit, riderblob::kOutfitCount - 1));
+        frac = last > 0.0f ? static_cast<float>(clamped) / last : 0.0f;
       }
       drawDial(hud, panelX + panelW - w * 0.10f, panelY + h * 0.115f, h * 0.052f, frac);
     }
     hud.rect(panelX + w * 0.04f, panelY + h * 0.205f,
              panelW - w * 0.08f, 1.5f, kInkMuted);
 
-    const float rowH = h * 0.073f;
-    const float rowStart = panelY + h * 0.235f;
+    // Eight rows (DIFFICULTY, GRAPHICS, VSYNC, RIDER, BACK), sized to fit cleanly.
+    const float rowH = h * 0.052f;
+    const float rowStart = panelY + h * 0.215f;
     for (int i = 0; i < kSettingCount; ++i) {
       const float y = rowStart + static_cast<float>(i) * rowH;
       const bool selected = i == ui.settingsIndex;
@@ -471,18 +560,19 @@ void drawLoading(Hud& hud, const UiState& ui, int width, int height) {
   hud.rect(0.0f, 0.0f, w, std::max(2.0f, h * 0.004f), kInkAccent);
 
   const float panelW = w * 0.58f;
-  const float panelH = h * 0.48f;
+  const float panelH = h * 0.60f;
   const float panelX = (w - panelW) * 0.5f;
-  const float panelY = h * 0.25f;
+  const float panelY = h * 0.17f;
   angularPanel(hud, panelX, panelY, panelW, panelH, kInkPanel, h * 0.035f);
-  drawBrandMark(hud, w * 0.43f, h * 0.29f, w * 0.14f, h * 0.12f);
-  centered(hud, w, h * 0.44f, scale + 2.0f, kInkWhite, "LOADING", false);
-  centered(hud, w, h * 0.54f, scale + 1.0f, kInkAccent, ui.mapName, false);
+  const float logoSize = std::min(w * 0.20f, h * 0.25f);
+  drawLogoShowcase(hud, w * 0.5f, h * 0.34f, logoSize);
+  centered(hud, w, h * 0.515f, scale + 2.0f, kInkWhite, "LOADING", false);
+  centered(hud, w, h * 0.595f, scale + 1.0f, kInkAccent, ui.mapName, false);
 
   const float barW = w * 0.38f;
   const float barH = 4.0f * scale;
   const float barX = (w - barW) * 0.5f;
-  const float barY = h * 0.64f;
+  const float barY = h * 0.685f;
   const float progress =
       clamp01(1.0f - ui.loadingTimer / std::max(ui.loadingTotal, 1e-3f));
   angularPanel(hud, barX, barY, barW, barH, kInkMuted, barH * 0.7f);
@@ -491,7 +581,7 @@ void drawLoading(Hud& hud, const UiState& ui, int width, int height) {
                  std::min(barH * 0.7f, barW * progress * 0.2f));
   }
 
-  centered(hud, w, h * 0.82f, tipScale, kInkGrey,
+  centered(hud, w, h * 0.84f, tipScale, kInkGrey,
            ui.gamepad ? "R STICK SPIN   LB TUCK   A HOP"
                       : "ARROWS FLY   Q/E SPIN   SPACE HOP",
            false);

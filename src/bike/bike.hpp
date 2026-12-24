@@ -1,8 +1,12 @@
 #pragma once
+#include <array>
+
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 
+#include "bike/rider_rig.hpp"
 #include "core/config.hpp"
+#include "core/crash_event.hpp"
 
 namespace trails {
 
@@ -155,20 +159,64 @@ class Bike {
 
   /** True from the moment a landing is called a crash until the respawn. */
   bool crashed() const { return state_ == RideState::kTumbling; }
+
+  /**
+   * The one crash event. Filled once, inside the step that called the crash,
+   * and never mutated again, so the camera, the audio layer, the particle
+   * burst and the ragdoll all read the same numbers instead of each
+   * re-deriving their own. Only meaningful while crashed() is true.
+   */
+  const CrashEvent& lastCrashEvent() const { return crashEvent_; }
+  /**
+   * Bumped exactly once per crash. A consumer that wants to fire something on
+   * the crash frame compares it against the value it saw last frame, which is
+   * reliable even if a frame runs no simulation steps.
+   */
+  unsigned crashSerial() const { return crashSerial_; }
   /** 0 at the start of the tumble, 1 once the bike has finished tumbling. */
   float crashProgress() const;
   /** 1 while the bike is still visible, falling to 0 over the fade. */
   float crashAlpha() const;
 
   /**
-   * True while a crash is being played out as a Jolt ragdoll - the wreck and
-   * the thrown rider as two dynamic bodies - rather than the scripted tumble
-   * the headless self-test still uses. When it is true, position()/orientation()
-   * are the wreck body's pose and the rider has its own (riderPosition()).
+   * True while a crash is being played out on Jolt bodies - the wreck box and
+   * the sixteen-limb articulated rider - rather than the scripted tumble the
+   * headless self-test still uses. When it is true, position()/orientation()
+   * are the wreck body's pose and each limb has its own (limbPosition()).
    */
   bool ragdollActive() const { return ragdoll_; }
-  const glm::vec3& riderPosition() const { return riderPosition_; }
-  const glm::quat& riderOrientation() const { return riderOrientation_; }
+  /** One segment's world pose while the crash runs on Jolt bodies. The index is
+   *  a RigSegment, in the order rider_rig.hpp lays the skeleton out. */
+  const glm::vec3& limbPosition(int limb) const { return limbPosition_[limb]; }
+  const glm::quat& limbOrientation(int limb) const { return limbOrientation_[limb]; }
+
+  /** The pedalling payload: crank phase, cadence, speed, bars and lean. The
+   *  drawn legs and the drawn cranks are both posed from this. */
+  PedalPayload pedalPayload() const;
+  /** Crank phase in radians; drives the cranks and the legs' IK. */
+  float crankAngle() const { return crankAngle_; }
+  /** Crank cadence in rpm, locked to ground speed while pedalling. */
+  float pedalRPM() const { return pedalRPM_; }
+  /** Smoothed brake application 0..1, for rider posture, rear skid and audio. */
+  float brakingFactor() const { return brakingFactor_; }
+  /** Visual handlebar shudder from rocky chatter and glancing obstacle scrapes. */
+  float barChatterAngle() const;
+  /** Peak wheel suspension travel speed this step (m/s), for damper & stone SFX. */
+  float maxSuspensionTravelRate() const { return maxWheelTravelRate_; }
+
+  // --- Gameplay & animation event stamps (monotonic across the session) ----
+  unsigned jumpSerial() const { return jumpSerial_; }
+  unsigned suspensionSerial() const { return suspensionSerial_; }
+  float lastSuspensionStroke() const { return lastSuspensionStroke_; }
+  unsigned scrapeSerial() const { return scrapeSerial_; }
+  const glm::vec3& lastScrapePoint() const { return scrapePoint_; }
+  const glm::vec3& lastScrapeNormal() const { return scrapeNormal_; }
+  float lastScrapeStrength() const { return scrapeStrength_; }
+
+  /** Feeds world-space animation cues (overhead tunnel roof, gate/cairn pass). */
+  void setTunnelCover(bool underCover) { underTunnelCover_ = underCover; }
+  void triggerGatePass() { gatePulse_ = 1.0f; }
+  void setRockSurface(bool onRock) { onRockSurface_ = onRock; }
 
   float topSpeed() const { return topSpeed_; }
 
@@ -263,14 +311,54 @@ class Bike {
   glm::vec3 tumbleAxis_{1.0f, 0.0f, 0.0f};
   float tumbleSpin_ = 0.0f;
 
+  // The one crash event, filled the instant a crash is called (see
+  // beginTumble) and read by every system that reacts to it afterwards.
+  CrashEvent crashEvent_{};
+  unsigned crashSerial_ = 0;
+
   // --- Ragdoll --------------------------------------------------------------
-  // When the game hands the bike a world, a crash spawns two Jolt bodies - the
-  // wreck and the thrown rider - and the scripted tumble above steps aside.
+  // When the game hands the bike a world, a crash spawns the wreck box plus a
+  // sixteen-body articulated rider on Jolt, and the scripted tumble above steps
+  // aside. There is no single rider collider: every one of the sixteen segments
+  // is its own body, and these two arrays are their read-back world poses.
   bool ragdoll_ = false;    // a crash is running on Jolt bodies right now
   int wreckHandle_ = -1;    // the bike's box in the world
-  int bodyHandle_ = -1;     // the rider's box in the world
-  glm::vec3 riderPosition_{0.0f};
-  glm::quat riderOrientation_{1.0f, 0.0f, 0.0f, 0.0f};
+  int ragdollHandle_ = -1;  // the sixteen-limb rider in the world
+  std::array<glm::vec3, kRigSegmentCount> limbPosition_{};
+  std::array<glm::quat, kRigSegmentCount> limbOrientation_{};
+
+  // Crank phase and cadence. The cranks are locked to ground speed while the
+  // rider is pedalling (the drivetrain's development, rig::kDevPerCrankRev) and
+  // freewheel down when they are not, and the drawn legs are IK'd onto the same
+  // circle so the two can never disagree about where the pedal is.
+  float crankAngle_ = 0.0f;
+  float pedalRPM_ = 0.0f;
+  float brakingFactor_ = 0.0f;
+
+  // --- Extended rider & suspension animation channels ----------------------
+  float tuckSmooth_ = 0.0f;
+  float jumpPop_ = 0.0f;
+  float landingSquat_ = 0.0f;
+  float tunnelDuck_ = 0.0f;
+  float gatePulse_ = 0.0f;
+  float chatterPhase_ = 0.0f;
+  float chatterAmp_ = 0.0f;
+  float scrapeFlinch_ = 0.0f;
+  float scrapeBarKick_ = 0.0f;
+  float airRollAnim_ = 0.0f;
+  float airPitchAnim_ = 0.0f;
+  bool underTunnelCover_ = false;
+  bool onRockSurface_ = false;
+
+  float maxWheelTravelRate_ = 0.0f;
+  float susStrokeCooldown_ = 0.0f;
+  float lastSuspensionStroke_ = 0.0f;
+  unsigned jumpSerial_ = 0;
+  unsigned suspensionSerial_ = 0;
+  unsigned scrapeSerial_ = 0;
+  glm::vec3 scrapePoint_{0.0f};
+  glm::vec3 scrapeNormal_{0.0f, 1.0f, 0.0f};
+  float scrapeStrength_ = 0.0f;
 
   float suspensionPitchTorque_ = 0.0f;
 

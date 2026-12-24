@@ -1,0 +1,130 @@
+# MTB Biker Medium-Poly Material Library
+
+newmtl jersey_textured
+Ka 0.0120 0.0140 0.0170
+Kd 0.0800 0.0900 0.1100
+Ks 0.1800 0.1800 0.1800
+Ns 72.0
+d 1.0
+illum 2
+map_Kd 03_biker_enduro_jersey.png
+
+newmtl jersey_secondary
+Ka 0.0173 0.0188 0.0220
+Kd 0.0863 0.0941 0.1098
+Ks 0.1800 0.1800 0.1800
+Ns 72.0
+d 1.0
+illum 2
+
+newmtl jersey_accent
+Ka 0.1898 0.1914 0.1937
+Kd 0.9490 0.9569 0.9686
+Ks 0.2200 0.2200 0.2200
+Ns 88.0
+d 1.0
+illum 2
+
+newmtl pants_main
+Ka 0.0196 0.0212 0.0243
+Kd 0.0980 0.1059 0.1216
+Ks 0.1400 0.1400 0.1400
+Ns 56.0
+d 1.0
+illum 2
+
+newmtl pants_accent
+Ka 0.1569 0.0227 0.0290
+Kd 0.7843 0.1137 0.1451
+Ks 0.2500 0.2500 0.2500
+Ns 100.0
+d 1.0
+illum 2
+
+newmtl shoe_upper
+Ka 0.0235 0.0243 0.0267
+Kd 0.1176 0.1216 0.1333
+Ks 0.2000 0.2000 0.2000
+Ns 80.0
+d 1.0
+illum 2
+
+newmtl shoe_sole
+Ka 0.1569 0.0227 0.0290
+Kd 0.7843 0.1137 0.1451
+Ks 0.1000 0.1000 0.1000
+Ns 40.0
+d 1.0
+illum 2
+
+newmtl glove_main
+Ka 0.0173 0.0188 0.0220
+Kd 0.0863 0.0941 0.1098
+Ks 0.2200 0.2200 0.2200
+Ns 88.0
+d 1.0
+illum 2
+
+newmtl glove_accent
+Ka 0.1569 0.0227 0.0290
+Kd 0.7843 0.1137 0.1451
+Ks 0.3500 0.3500 0.3500
+Ns 140.0
+d 1.0
+illum 2
+
+newmtl skin
+Ka 0.1663 0.1239 0.0949
+Kd 0.8314 0.6196 0.4745
+Ks 0.3200 0.3200 0.3200
+Ns 128.0
+d 1.0
+illum 2
+
+newmtl helmet_main
+Ka 0.0173 0.0188 0.0220
+Kd 0.0863 0.0941 0.1098
+Ks 0.7600 0.7600 0.7600
+Ns 304.0
+d 1.0
+illum 2
+
+newmtl helmet_accent
+Ka 0.1569 0.0227 0.0290
+Kd 0.7843 0.1137 0.1451
+Ks 0.7200 0.7200 0.7200
+Ns 288.0
+d 1.0
+illum 2
+
+newmtl helmet_liner
+Ka 0.0188 0.0204 0.0235
+Kd 0.0941 0.1020 0.1176
+Ks 0.1200 0.1200 0.1200
+Ns 48.0
+d 1.0
+illum 2
+
+newmtl goggle_frame
+Ka 0.1569 0.0227 0.0290
+Kd 0.7843 0.1137 0.1451
+Ks 0.6000 0.6000 0.6000
+Ns 240.0
+d 1.0
+illum 2
+
+newmtl goggle_lens
+Ka 0.1804 0.0447 0.0549
+Kd 0.9020 0.2235 0.2745
+Ks 0.9200 0.9200 0.9200
+Ns 368.0
+d 1.0
+illum 2
+
+newmtl goggle_strap
+Ka 0.0204 0.0220 0.0251
+Kd 0.1020 0.1098 0.1255
+Ks 0.1500 0.1500 0.1500
+Ns 60.0
+d 1.0
+illum 2

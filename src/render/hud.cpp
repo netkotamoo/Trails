@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <cstdio>
 
+#include "render/logo_blob.hpp"
+
 namespace trails {
 namespace {
 
@@ -120,13 +122,16 @@ const char* kHudVertex = R"GLSL(#version 330 core
 layout(location = 0) in vec2 aPosition;
 layout(location = 1) in vec2 aUv;
 layout(location = 2) in vec4 aColor;
+layout(location = 3) in float aLayer;
 
 out vec2 vUv;
 out vec4 vColor;
+out float vLayer;
 
 void main() {
   vUv = aUv;
   vColor = aColor;
+  vLayer = aLayer;
   gl_Position = vec4(aPosition, 0.0, 1.0);
 }
 )GLSL";
@@ -134,11 +139,18 @@ void main() {
 const char* kHudFragment = R"GLSL(#version 330 core
 in vec2 vUv;
 in vec4 vColor;
+in float vLayer;
 out vec4 fragColor;
 
 uniform sampler2D uAtlas;
+uniform sampler2D uLogo;
 
 void main() {
+  if (vLayer > 0.5) {
+    vec4 tex = texture(uLogo, vUv);
+    fragColor = vec4(tex.rgb * vColor.rgb, tex.a * vColor.a);
+    return;
+  }
   // The atlas is single channel: it is a coverage mask, so the glyph colour
   // comes entirely from the vertex and one batch can hold many colours.
   float coverage = texture(uAtlas, vUv).r;
@@ -166,6 +178,21 @@ bool Hud::init() {
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
   glBindTexture(GL_TEXTURE_2D, 0);
 
+  std::vector<unsigned char> logoPixels;
+  if (logoblob::decodeLogo256(logoPixels)) {
+    glGenTextures(1, &logo_);
+    glBindTexture(GL_TEXTURE_2D, logo_);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, logoblob::kLogoWidth, logoblob::kLogoHeight, 0,
+                 GL_RGBA, GL_UNSIGNED_BYTE, logoPixels.data());
+    glGenerateMipmap(GL_TEXTURE_2D);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindTexture(GL_TEXTURE_2D, 0);
+  }
+
   glGenVertexArrays(1, &vao_);
   glGenBuffers(1, &vbo_);
   glBindVertexArray(vao_);
@@ -179,12 +206,20 @@ bool Hud::init() {
   glEnableVertexAttribArray(2);
   glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(HudVertex),
                         reinterpret_cast<const void*>(offsetof(HudVertex, color)));
+  glEnableVertexAttribArray(3);
+  glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(HudVertex),
+                        reinterpret_cast<const void*>(offsetof(HudVertex, layer)));
   glBindVertexArray(0);
   glBindBuffer(GL_ARRAY_BUFFER, 0);
   return true;
 }
 
 void Hud::shutdown() {
+  if (logo_ != 0) {
+    const GLuint texture = logo_;
+    glDeleteTextures(1, &texture);
+    logo_ = 0;
+  }
   if (atlas_ != 0) {
     const GLuint texture = atlas_;
     glDeleteTextures(1, &texture);
@@ -215,16 +250,16 @@ float Hud::textWidth(float scale, const std::string& value) {
 }
 
 void Hud::pushQuad(float x, float y, float width, float height, float u0, float v0,
-                   float u1, float v1, const glm::vec4& color) {
+                   float u1, float v1, const glm::vec4& color, float layer) {
   const float left = (x / static_cast<float>(width_)) * 2.0f - 1.0f;
   const float right = ((x + width) / static_cast<float>(width_)) * 2.0f - 1.0f;
   const float top = 1.0f - (y / static_cast<float>(height_)) * 2.0f;
   const float bottom = 1.0f - ((y + height) / static_cast<float>(height_)) * 2.0f;
 
-  const HudVertex a{{left, top}, {u0, v0}, color};
-  const HudVertex b{{left, bottom}, {u0, v1}, color};
-  const HudVertex c{{right, bottom}, {u1, v1}, color};
-  const HudVertex d{{right, top}, {u1, v0}, color};
+  const HudVertex a{{left, top}, {u0, v0}, color, layer};
+  const HudVertex b{{left, bottom}, {u0, v1}, color, layer};
+  const HudVertex c{{right, bottom}, {u1, v1}, color, layer};
+  const HudVertex d{{right, top}, {u1, v0}, color, layer};
   vertices_.push_back(a);
   vertices_.push_back(b);
   vertices_.push_back(c);
@@ -288,6 +323,12 @@ void Hud::circle(float centerX, float centerY, float radius, const glm::vec4& co
   }
 }
 
+void Hud::logo(float x, float y, float width, float height, float alpha) {
+  if (logo_ == 0 || width <= 0.0f || height <= 0.0f) return;
+  pushQuad(x, y, width, height, 0.0f, 0.0f, 1.0f, 1.0f,
+           glm::vec4(1.0f, 1.0f, 1.0f, alpha), 1.0f);
+}
+
 void Hud::text(float x, float y, float scale, const glm::vec4& color,
                const std::string& value, bool shadow) {
   if (shadow) {
@@ -323,6 +364,10 @@ void Hud::end() {
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, atlas_);
   shader_.set("uAtlas", 0);
+  glActiveTexture(GL_TEXTURE1);
+  glBindTexture(GL_TEXTURE_2D, logo_ != 0 ? logo_ : atlas_);
+  shader_.set("uLogo", 1);
+  glActiveTexture(GL_TEXTURE0);
 
   glBindVertexArray(vao_);
   glBindBuffer(GL_ARRAY_BUFFER, vbo_);

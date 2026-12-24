@@ -24,8 +24,22 @@ class ChaseCamera {
 
   const glm::vec3& position() const { return position_; }
 
-  /** Feeds the shake envelope; 0 = steady, 1 = a solid hit. */
+  /** Feeds the omni-directional shake envelope; 0 = steady, 1 = a solid hit.
+   *  Used by the landing thud, which has no meaningful direction. */
   void addShake(float amount);
+
+  /**
+   * A directional kick, for a crash that has a direction in it.
+   *
+   * `direction` is the way the eye is thrown; only its horizontal heading is
+   * used, so a bike slamming down a slope reads as a shove along the impact
+   * rather than a lurch toward the sky. `magnitude` is the peak eye offset in
+   * metres at the moment of the hit and `duration` how many seconds it takes to
+   * die away. Both are exposed as named constants at every call site; the
+   * amplitude is deliberately modest - the shake sells the hit, it never stands
+   * in for a physics fix.
+   */
+  void addShake(const glm::vec3& direction, float magnitude, float duration);
 
  private:
   /** The direction to sit behind, on the ground plane, or `fallback` if none. */
@@ -45,8 +59,18 @@ class ChaseCamera {
    */
   glm::vec3 heading_{0.0f, 0.0f, 1.0f};
   float fov_ = 0.0f;
+  // Omni-directional shake (landings): a scalar envelope driving noise on all
+  // three axes at once.
   float shake_ = 0.0f;
   float shakeTime_ = 0.0f;
+  // Directional shake (crashes): a decaying oscillation along a fixed world
+  // heading, with a little rattle across it. Kept apart from `shake_` so the
+  // two can be scaled independently - a landing should never shove the camera
+  // sideways, and a crash should never be mistaken for a run of small hits.
+  glm::vec3 shakeDir_{0.0f, 0.0f, 1.0f};  // unit, flat heading of the shove
+  float shakeDirMag_ = 0.0f;              // m, peak eye offset of this kick
+  float shakeDirTime_ = 0.0f;             // s, elapsed since the kick was applied
+  float shakeDirDur_ = 0.0f;              // s, total life of this kick
 };
 
 }  // namespace trails

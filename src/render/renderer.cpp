@@ -45,6 +45,8 @@ out vec4 fragColor;
 uniform mat4 uLightSpace;
 uniform sampler2D uShadowMap;
 uniform vec2 uShadowTexel;
+uniform int uShadowMode;  // 0 = off (potato/low), 1 = 1-tap (medium), 2 = 9-tap PCF (high)
+uniform int uFastShade;   // 1 = skip specular/rim math on potato preset
 
 uniform vec3 uSunDirection;
 uniform vec3 uSunColor;
@@ -52,6 +54,15 @@ uniform float uSunIntensity;
 uniform vec3 uHemiSky;
 uniform vec3 uHemiGround;
 uniform float uHemiIntensity;
+
+uniform float uSpecular;
+uniform float uGloss;
+
+/** Grazing-angle silhouette highlight. uRim = 0 switches it off, which is the
+ *  default for the world; only the rider dials it up, so the terrain and props
+ *  keep their pure-Lambert look and never gain a glow. */
+uniform float uRim;
+uniform vec3 uRimColor;
 
 uniform vec3 uFogColor;
 uniform float uFogNear;
@@ -64,12 +75,17 @@ uniform float uOpacity;
 const float PI = 3.14159265359;
 
 float shadowFactor(vec3 worldPos, float ndl) {
+  if (uShadowMode == 0) return 1.0;
   vec4 lp = uLightSpace * vec4(worldPos, 1.0);
   vec3 proj = lp.xyz / lp.w * 0.5 + 0.5;
   if (proj.z > 1.0 || proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0) {
     return 1.0;  // outside the shadow box: treat as lit
   }
   float bias = max(0.0009 * (1.0 - ndl), 0.00012);
+  if (uShadowMode == 1) {
+    float d = texture(uShadowMap, proj.xy).r;
+    return (proj.z - bias) > d ? 0.15 : 1.0;
+  }
   float sum = 0.0;
   for (int y = -1; y <= 1; ++y) {
     for (int x = -1; x <= 1; ++x) {
@@ -127,6 +143,16 @@ void main() {
                     mix(uHemiGround, uHemiSky, 0.5 + 0.5 * n.y) * uHemiIntensity;
 
   vec3 color = vColor * irradiance / PI;
+
+  if (uFastShade == 0) {
+    vec3 viewDir = normalize(uCameraPos - vWorldPos);
+    vec3 halfDir = normalize(viewDir - uSunDirection);
+    float spec = pow(max(dot(n, halfDir), 0.0), uGloss) * uSpecular * visibility;
+    color += uSunColor * uSunIntensity * spec;
+
+    float rim = pow(1.0 - max(dot(n, viewDir), 0.0), 3.0) * uRim;
+    color += uRimColor * rim;
+  }
 
   float viewDepth = length(vWorldPos - uCameraPos);
   float fogFactor = smoothstep(uFogNear, uFogFar, viewDepth);
@@ -216,6 +242,46 @@ void main() {
 // Renderer
 // ---------------------------------------------------------------------------
 
+const char* graphicsPresetLabel(GraphicsPreset preset) {
+  switch (preset) {
+    case GraphicsPreset::kPotato: return "POTATO";
+    case GraphicsPreset::kLow:    return "LOW";
+    case GraphicsPreset::kMedium: return "MEDIUM";
+    case GraphicsPreset::kHigh:   return "HIGH";
+    case GraphicsPreset::kCount:  break;
+  }
+  return "LOW";
+}
+
+float Renderer::particleScale() const {
+  switch (preset_) {
+    case GraphicsPreset::kPotato: return 0.25f;
+    case GraphicsPreset::kLow:    return 0.50f;
+    case GraphicsPreset::kMedium: return 0.80f;
+    case GraphicsPreset::kHigh:   return 1.00f;
+    case GraphicsPreset::kCount:  break;
+  }
+  return 0.50f;
+}
+
+void Renderer::setGraphicsPreset(GraphicsPreset preset) {
+  preset_ = preset;
+  if (preset_ == GraphicsPreset::kHigh) {
+    glEnable(GL_MULTISAMPLE);
+  } else {
+    glDisable(GL_MULTISAMPLE);
+  }
+
+  const int targetShadow = (preset_ == GraphicsPreset::kHigh) ? render::kShadowSize : 1024;
+  if (shadowTex_ != 0 && targetShadow != shadowSize_) {
+    shadowSize_ = targetShadow;
+    glBindTexture(GL_TEXTURE_2D, shadowTex_);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, shadowSize_, shadowSize_, 0,
+                 GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+    glBindTexture(GL_TEXTURE_2D, 0);
+  }
+}
+
 bool Renderer::init() {
   if (!lit_.build(kLitVertex, kLitFragment, "lit") ||
       !depth_.build(kDepthVertex, kDepthFragment, "depth") ||
@@ -225,10 +291,11 @@ bool Renderer::init() {
 
   glGenVertexArrays(1, &emptyVao_);  // core profile needs a VAO bound for the sky
 
+  shadowSize_ = (preset_ == GraphicsPreset::kHigh) ? render::kShadowSize : 1024;
   glGenTextures(1, &shadowTex_);
   glBindTexture(GL_TEXTURE_2D, shadowTex_);
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, render::kShadowSize,
-               render::kShadowSize, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, shadowSize_,
+               shadowSize_, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
@@ -256,7 +323,11 @@ bool Renderer::init() {
   glEnable(GL_CULL_FACE);
   glCullFace(GL_BACK);
   glFrontFace(GL_CCW);
-  glEnable(GL_MULTISAMPLE);
+  if (preset_ == GraphicsPreset::kHigh) {
+    glEnable(GL_MULTISAMPLE);
+  } else {
+    glDisable(GL_MULTISAMPLE);
+  }
   return true;
 }
 
@@ -288,7 +359,7 @@ glm::mat4 Renderer::computeLightSpace(const glm::vec3& focus) const {
   // bike moves along the hill.
   const glm::vec3 t1 = glm::normalize(glm::cross(dir, up));
   const glm::vec3 t2 = glm::normalize(glm::cross(dir, t1));
-  const float texel = (2.0f * render::kShadowExtent) / static_cast<float>(render::kShadowSize);
+  const float texel = (2.0f * render::kShadowExtent) / static_cast<float>(shadowSize_);
   glm::vec3 snapped = focus;
   const auto snapAxis = [&](const glm::vec3& axis) {
     const float d = glm::dot(snapped, axis);
@@ -306,9 +377,10 @@ glm::mat4 Renderer::computeLightSpace(const glm::vec3& focus) const {
 }
 
 void Renderer::beginShadowPass(const glm::vec3& focus) {
+  if (preset_ < GraphicsPreset::kMedium) return;
   lightSpace_ = computeLightSpace(focus);
   glBindFramebuffer(GL_FRAMEBUFFER, shadowFbo_);
-  glViewport(0, 0, render::kShadowSize, render::kShadowSize);
+  glViewport(0, 0, shadowSize_, shadowSize_);
   glClear(GL_DEPTH_BUFFER_BIT);
 
   // Front-face culling pushes the acne to the far side of every surface.
@@ -321,11 +393,13 @@ void Renderer::beginShadowPass(const glm::vec3& focus) {
 }
 
 void Renderer::drawShadowCaster(const Mesh& mesh, const glm::mat4& model) {
+  if (preset_ < GraphicsPreset::kMedium) return;
   depth_.set("uModel", model);
   mesh.draw();
 }
 
 void Renderer::endShadowPass() {
+  if (preset_ < GraphicsPreset::kMedium) return;
   glDisable(GL_POLYGON_OFFSET_FILL);
   glCullFace(GL_BACK);
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -368,21 +442,45 @@ void Renderer::beginFrame(const CameraView& camera) {
   lit_.set("uHemiSky", environment::hemiSkyColor());
   lit_.set("uHemiGround", environment::hemiGroundColor());
   lit_.set("uHemiIntensity", environment::hemiIntensity());
+  lit_.set("uSpecular", specular_);
+  lit_.set("uGloss", gloss_);
+  lit_.set("uRim", rim_);
+  lit_.set("uRimColor", environment::hemiSkyColor());
+  const int shadowMode = (preset_ == GraphicsPreset::kHigh)     ? 2
+                         : (preset_ == GraphicsPreset::kMedium) ? 1
+                                                                : 0;
+  const int fastShade = (preset_ == GraphicsPreset::kPotato) ? 1 : 0;
+  const float fogNear = (preset_ == GraphicsPreset::kPotato) ? 90.0f
+                        : (preset_ == GraphicsPreset::kLow)  ? 115.0f
+                                                             : environment::fogNear();
+  const float fogFar = (preset_ == GraphicsPreset::kPotato)   ? 340.0f
+                       : (preset_ == GraphicsPreset::kLow)    ? 480.0f
+                       : (preset_ == GraphicsPreset::kMedium) ? 680.0f
+                                                              : environment::fogFar();
   lit_.set("uFogColor", fog);
-  lit_.set("uFogNear", environment::fogNear());
-  lit_.set("uFogFar", environment::fogFar());
+  lit_.set("uFogNear", fogNear);
+  lit_.set("uFogFar", fogFar);
+  lit_.set("uShadowMode", shadowMode);
+  lit_.set("uFastShade", fastShade);
   lit_.set("uShadowTexel",
-           glm::vec2(1.0f / static_cast<float>(render::kShadowSize),
-                     1.0f / static_cast<float>(render::kShadowSize)));
+           glm::vec2(1.0f / static_cast<float>(shadowSize_),
+                     1.0f / static_cast<float>(shadowSize_)));
 
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, shadowTex_);
   lit_.set("uShadowMap", 0);
 }
 
-void Renderer::drawMesh(const Mesh& mesh, const glm::mat4& model, float opacity) {
+void Renderer::drawMesh(const Mesh& mesh, const glm::mat4& model, float opacity,
+                        float specular, float gloss, float rim) {
   lit_.set("uModel", model);
   lit_.set("uOpacity", opacity);
+  // kGlobalSpecular (negative) means "keep the Renderer's default for this mesh".
+  lit_.set("uSpecular", specular >= 0.0f ? specular : specular_);
+  lit_.set("uGloss", gloss >= 0.0f ? gloss : gloss_);
+  // Always written (never left stale from the previous draw): the world's
+  // default is the zero rim that beginFrame() set.
+  lit_.set("uRim", rim >= 0.0f ? rim : rim_);
   mesh.draw();
 }
 

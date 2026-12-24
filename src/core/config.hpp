@@ -58,6 +58,10 @@ namespace ui {
 inline constexpr float kLoadingSeconds = 1.2f;
 /** One press of a volume key moves a fader by this much. */
 inline constexpr float kVolumeStep = 0.1f;
+/** Which baked rider outfit the game opens on (index into assets/rider_0*.rdr -
+ *  see riderblob::kOutfitCount). The player can cycle it on the settings screen;
+ *  this only picks the starting one. */
+inline constexpr int kRiderOutfit = 0;
 }  // namespace ui
 
 // --- R1: checkpoints and the finish loop ------------------------------------
@@ -307,30 +311,103 @@ inline constexpr float kTumbleSpin     = 6.4f;  // rad/s end-over-end
  * seconds until it respawned. Tied to the spin, the twist dies with it.
  */
 inline constexpr float kTumbleTwistRatio = 0.27f;
+/**
+ * Contact duration (s) a crash's momentum is spread over to turn it into a
+ * force: force = momentum / contact time. About 0.045 s is a hard body hit's
+ * contact window, and it is what makes the crash handoff read as a punch
+ * rather than a shove - stretch the same momentum over longer and it reads as
+ * a gentle nudge instead of an impact.
+ */
+inline constexpr float kCrashContactTime = 0.045f;  // s
+/**
+ * How fast the crashed wheels spin down after a bail, in 1/s. The wheels are
+ * seeded with the bike's real ground speed at the crash (see beginTumble) and
+ * decay toward zero from there, so a fast get-off leaves the tyres whirring
+ * and a slow one does not - instead of both being wound up to one fixed rate.
+ */
+inline constexpr float kCrashWheelSpinDamp = 1.2f;  // 1/s
+/**
+ * Closing speed into a tree or rock (m/s) that counts as a crash rather than a
+ * glancing scrub. Below it the bike only slides along the obstacle and keeps
+ * its line; at or above it the hit is handed off to the crash - one rider, one
+ * wreck - the way a real head-on into something that does not give ends a run.
+ */
+inline constexpr float kObstacleCrashSpeed = 9.0f;  // m/s
 
-// --- Ragdoll ----------------------------------------------------------------
-// When the world is live, a crash hands the bike and the rider to Jolt as two
-// separate dynamic boxes: they are then thrown where their momentum and the
-// ground take them instead of playing a canned tumble. The scripted sequence
-// above is still the fallback for a bike with no world under it (the self-test
-// drives one), so nothing here is on the critical path of a headless run.
-/** Half-sizes of the wreck box that stands in for the tumbling bike. */
+// --- Ragdoll: the wreck box ------------------------------------------------
+// The wreck is a single dynamic box that stands in for the tumbling bike; the
+// rider is *not* - it is an articulated sixteen-segment body (see `rig` below).
 inline constexpr float kWreckHalfZ      = 0.58f;  // nose to tail
 inline constexpr float kWreckHalfY      = 0.26f;
 inline constexpr float kWreckHalfX      = 0.13f;
-/** Half-sizes of the rider's body box. */
-inline constexpr float kBodyHalfX       = 0.20f;
-inline constexpr float kBodyHalfY       = 0.32f;
-inline constexpr float kBodyHalfZ       = 0.20f;
-/** Where the rider's box starts relative to the bike, in chassis space. */
-inline constexpr float kBodySeatUp      = 0.75f;
-inline constexpr float kBodySeatBack    = 0.15f;
-/** Upward kick handed to both bodies on a crash, m/s. The bike keeps most of
- *  the rider's forward momentum; the body is thrown a touch further. */
-inline constexpr float kRagdollUpKick   = 2.6f;
 inline constexpr float kWreckSpin       = 5.0f;   // rad/s of tumble seeded at the crash
-inline constexpr float kBodySpin        = 6.5f;
 }  // namespace bike
+
+// --- Ragdoll: the articulated rider -----------------------------------------
+// The rider is NOT one collider. A crash throws sixteen separate segments -
+// pelvis, chest, neck, head, two upper arms, two forearms, two hands, two
+// thighs, two shins and two feet - and every one of them is its own Jolt body
+// with its own fitted box or capsule collider, its own mass and its own joint
+// to its parent. A single box, or any hull shared across two limbs, is
+// forbidden: that is exactly what made the old crash read as a crate instead of
+// a person. The skeleton itself - bone lengths, collider sizes, masses and
+// joint limits - lives in one place, src/bike/rider_rig.cpp, so the drawn pose
+// and the simulated pose can never drift apart. The numbers here are the shared
+// knobs the physics and the pose both read.
+namespace rig {
+/** Total mass of the rider (kg). Split across the sixteen segments in
+ *  rider_rig.cpp; the sum there is tuned to this. */
+inline constexpr float kMass            = 75.0f;
+/** Damping on every limb body, so a thrown tumble winds down and settles
+ *  instead of grating along the dirt forever. Angular damping was raised from
+ *  0.55: with almost none, a thrown limb keeps whipping round its joint for the
+ *  whole fall, which is the single biggest reason the body read as a scarf
+ *  rather than a person. It is high enough to kill the wild spin but well
+ *  below 1.0, so gravity still swings the limbs and the tumble still reads. */
+inline constexpr float kLinearDamping   = 0.20f;
+inline constexpr float kAngularDamping  = 0.80f;
+/** Friction/restitution of a limb against the ground. */
+inline constexpr float kFriction        = 0.65f;
+inline constexpr float kRestitution     = 0.08f;
+/** Jolt solver iterations while a ragdoll is live. A chain of sixteen jointed
+ *  bodies needs far more than the ten-step default to stay together under a
+ *  hard impact, or the arms stretch off the body. Raised from 18: a sixteen
+ *  long chain is the worst case for the velocity solver, and the extra passes
+ *  are what stop the far limbs (hands, feet) relaxing away from the torso. */
+inline constexpr int   kVelocitySteps   = 24;
+inline constexpr int   kPairedSteps     = 4;
+/** A crash winds a little extra spin into each limb on top of the bike's own
+ *  angular velocity, so the sixteen pieces scatter instead of flying in lock
+ *  step. Kept small - lowered from 2.2. That figure was larger than the bike's
+ *  own velocity at any speed below 8 m/s, so at the moment of detachment it
+ *  flung every limb away from its neighbours before the joints had a chance to
+ *  hold, and the whole body blossomed apart. It decorates the bike's velocity
+ *  now; it no longer replaces it. */
+inline constexpr float kLimbScatter     = 0.7f;
+/** Angular friction torque a joint may apply, in N*m, per kg of the *child*
+ *  limb it carries. This is the substance the rig was missing: with the old
+ *  `mMaxFrictionTorque = 0.0f` every joint was perfectly free, so a thrown
+ *  limb rotated about its neighbour with zero resistance and the assembled
+ *  body had no more coherence than a bag of sticks. Scaled by the child's mass
+ *  so a heavy limb (a thigh) is held firmly and a light one (a hand) stays
+ *  loose, then clamped so the torso joint still lets the body fold. */
+inline constexpr float kJointFrictionPerKg = 0.60f;
+inline constexpr float kJointFrictionMin   = 0.35f;  // N*m floor (light limbs)
+inline constexpr float kJointFrictionMax   = 4.00f;  // N*m ceiling (torso/hip)
+
+// --- Pedalling --------------------------------------------------------------
+// The crank turns once per this many metres of wheel travel (the drivetrain's
+// development), so crank RPM is locked to ground speed the way a real bike
+// locks them: pedal faster to go faster, coast and the cranks freewheel down.
+inline constexpr float kDevPerCrankRev  = 5.8f;   // m of travel per crank rev
+inline constexpr float kCrankRadius     = 0.17f;  // crank arm length (m)
+inline constexpr float kCadenceMin      = 32.0f;  // rpm floor while pedalling
+inline constexpr float kCadenceMax      = 118.0f; // rpm ceiling
+inline constexpr float kCadenceFreewheel = 2.2f;  // 1/s, coast-down when not pedalling
+/** How much the torso leans/rolls with the bike's own lean and steering. */
+inline constexpr float kSpineLeanGain   = 0.30f;
+inline constexpr float kSpineSteerGain  = 0.22f;
+}  // namespace rig
 
 // --- Milestone 4: tricks and scoring -----------------------------------------
 // Everything the player earns is measured off the chassis rotations the bike

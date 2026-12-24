@@ -1,10 +1,15 @@
 #include "bike/bike.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
+#include <vector>
 
+#include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
 
+#include "bike/rider_rig.hpp"
 #include "core/config.hpp"
 #include "core/math_utils.hpp"
 #include "core/tuning.hpp"
@@ -45,6 +50,37 @@ glm::vec3 localMount(int index) {
 }
 
 float axisZ(int index) { return index == 0 ? -bike::kZAxleOffset : bike::kZAxleOffset; }
+
+/**
+ * The crash the current step is about to start, plus the simulated-step index.
+ *
+ * judgeTouchdown() decides a crash but beginTumble() takes no arguments (its
+ * declaration in bike.hpp is frozen), so the few facts only the rule knows -
+ * the factor it fired on and the exact surface normal it judged against - are
+ * parked here for the single call into beginTumble() and consumed immediately.
+ * One bike per process, one slot: these values never outlive the crash that set
+ * them, and beginTumble() clears them the moment it has read them. The step
+ * counter is bumped once per simulated step so a crash event can carry the
+ * fixed-step index it was decided on.
+ */
+struct PendingCrash {
+  int factor = 0;
+  bool fromObstacle = false;
+  glm::vec3 contactNormal{0.0f, 1.0f, 0.0f};
+};
+PendingCrash g_pendingCrash{};
+std::uint32_t g_simTick = 0;
+
+/**
+ * Which surface a crash happened on. The heightfield trail is dirt or packed
+ * loam; a blow against the scenery is a rock or a tree trunk. A timber bridge
+ * deck is *not* distinguishable from dirt through the public terrain API
+ * (terrain.hpp exposes no deck/surface tag), so this classifies dirt versus
+ * rock only and reports a deck crash honestly as dirt rather than guessing.
+ */
+SurfaceType classifyCrashSurface(bool fromObstacle, const glm::vec3& pos) {
+  return fromObstacle ? SurfaceType::kRock : terrain::surfaceAt(pos.x, pos.z);
+}
 
 }  // namespace
 
@@ -129,9 +165,33 @@ void Bike::placeAt(const glm::vec3& position, float yaw) {
   if (world_ != nullptr) world_->clearDynamics();
   ragdoll_ = false;
   wreckHandle_ = -1;
-  bodyHandle_ = -1;
-  riderPosition_ = position_;
-  riderOrientation_ = orientation_;
+  ragdollHandle_ = -1;
+  // The read-back limb poses belong to a ragdoll that has just been dropped;
+  // clear them so a fresh start (or a respawn) never draws a stale crash pose.
+  // The pedalling state is reset too, so the cranks and the IK legs leave from
+  // a known phase rather than wherever the last crash froze them.
+  limbPosition_.fill(glm::vec3(0.0f));
+  limbOrientation_.fill(glm::quat(1.0f, 0.0f, 0.0f, 0.0f));
+  crankAngle_ = 0.0f;
+  pedalRPM_ = 0.0f;
+  brakingFactor_ = 0.0f;
+  tuckSmooth_ = 0.0f;
+  jumpPop_ = 0.0f;
+  landingSquat_ = 0.0f;
+  tunnelDuck_ = 0.0f;
+  gatePulse_ = 0.0f;
+  chatterPhase_ = 0.0f;
+  chatterAmp_ = 0.0f;
+  scrapeFlinch_ = 0.0f;
+  scrapeBarKick_ = 0.0f;
+  airRollAnim_ = 0.0f;
+  airPitchAnim_ = 0.0f;
+  underTunnelCover_ = false;
+  onRockSurface_ = false;
+  maxWheelTravelRate_ = 0.0f;
+  susStrokeCooldown_ = 0.0f;
+  // crashSerial_ is deliberately *not* reset: it is a session-long monotonic
+  // stamp, so a consumer that watches it keeps working across a respawn.
 }
 
 float Bike::crashProgress() const {
@@ -160,6 +220,32 @@ float Bike::forwardSpeed() const {
   return glm::dot(velocity_, flat / len);
 }
 
+float Bike::barChatterAngle() const {
+  return 0.032f * chatterAmp_ * std::sin(chatterPhase_) + scrapeBarKick_;
+}
+
+PedalPayload Bike::pedalPayload() const {
+  PedalPayload payload;
+  payload.crankAngle = crankAngle_;
+  payload.pedalRPM = pedalRPM_;
+  payload.bikeSpeed = forwardSpeed();
+  payload.steerAngle = steerAngle_;
+  payload.leanAngle = roll_;
+  payload.brakingFactor = brakingFactor_;
+  payload.isGrounded = !airborne_;
+  payload.preloadCharge = preloadCharge_;
+  payload.jumpPop = jumpPop_;
+  payload.landingSquat = landingSquat_;
+  payload.tuckAmount = tuckSmooth_;
+  payload.tunnelDuck = tunnelDuck_;
+  payload.gatePulse = gatePulse_;
+  payload.chatter = chatterAmp_ * std::sin(chatterPhase_);
+  payload.scrapeFlinch = scrapeFlinch_;
+  payload.airRoll = airRollAnim_;
+  payload.airPitch = airPitchAnim_;
+  return payload;
+}
+
 glm::vec3 Bike::wheelAxleLocal(int index) const {
   const float travel = bike::kSusRestLength - wheels_[index].compression;
   return glm::vec3(0.0f, bike::kMountY - travel, axisZ(index));
@@ -170,6 +256,7 @@ void Bike::updateSuspension(float dt) {
 
   float totalLoad = 0.0f;
   float pitchTorque = 0.0f;
+  float peakRate = 0.0f;
   glm::vec3 normalSum(0.0f);
   int contacts = 0;
 
@@ -204,6 +291,7 @@ void Bike::updateSuspension(float dt) {
     float travelRate = 0.0f;  // positive while compressing
     if (wheelRayValid_[i] && dt > 0.0f) {
       travelRate = (wheelPrevDistance_[i] - hit.distance) / dt;
+      peakRate = std::max(peakRate, std::abs(travelRate));
     }
     wheelPrevDistance_[i] = hit.distance;
     wheelRayValid_[i] = true;
@@ -226,6 +314,13 @@ void Bike::updateSuspension(float dt) {
 
   if (contacts > 0) groundNormal_ = glm::normalize(normalSum);
   suspensionPitchTorque_ = pitchTorque;
+  maxWheelTravelRate_ = peakRate;
+  if (susStrokeCooldown_ > 0.0f) susStrokeCooldown_ = std::max(0.0f, susStrokeCooldown_ - dt);
+  if (peakRate > 1.25f && susStrokeCooldown_ <= 0.0f) {
+    lastSuspensionStroke_ = clamp01((peakRate - 1.0f) / 4.5f);
+    susStrokeCooldown_ = 0.16f;
+    ++suspensionSerial_;
+  }
 
   // Both springs push straight up the chassis axis.
   velocity_ += chassisUp * (totalLoad / bike::kMass) * sim::kFixedDt;
@@ -241,6 +336,10 @@ glm::vec3 Bike::clampMotion(glm::vec3 motion) {
       world_->castSphere(position_, bike::kChassisRadius, motion);
   if (!hit.hit) return motion;
 
+  // Closing speed straight into the obstacle, in m/s, measured on the arrival
+  // velocity before the glancing scrub below touches it.
+  const float closing = std::max(-glm::dot(velocity_, hit.pushOut), 0.0f);
+
   const float dist = glm::length(motion);
   // Refuse the part of the step that would carry the chassis into the obstacle,
   // keeping a skin so the sphere never ends up exactly touching. The bike moves
@@ -251,6 +350,34 @@ glm::vec3 Bike::clampMotion(glm::vec3 motion) {
   // Already overlapping (a spawn inside the scenery, or a very fast approach):
   // ease straight back out along the surface, or the bike would stay wedged.
   if (hit.fraction <= 0.0f) clamped += hit.pushOut * bike::kChassisSkin;
+
+  // A hard enough head-on is a crash, not a glancing blow. Run the same landing
+  // rule the ground uses, with the obstacle's own push-out as the contact
+  // normal: leaning flat into a trunk reads as the bike being on its side
+  // against it, so a fast enough hit fires the up-alignment factor. Judged
+  // before the scrub below, so beginTumble captures the full arrival velocity.
+  if (closing > bike::kObstacleCrashSpeed) {
+    g_pendingCrash.fromObstacle = true;
+    if (!judgeTouchdown(hit.pushOut, true, closing)) {
+      g_pendingCrash.fromObstacle = false;  // judged recoverable: not a crash
+    }
+  }
+
+  // Glancing obstacle touch/scrape while riding (did not crash): trigger
+  // touchingsmtwhiledriving.ogg, rider shoulder flinch, bar twitch and sparks.
+  if (state_ != RideState::kTumbling) {
+    const float spd = glm::length(velocity_);
+    if (spd > 1.4f) {
+      scrapePoint_ = hit.point;
+      scrapeNormal_ = hit.pushOut;
+      scrapeStrength_ = clamp01(std::max(closing * 0.16f, spd * 0.08f));
+      // pushOut pointing along local +X (rider's left) pushes rider left (+flinch).
+      const float sideSign = glm::dot(hit.pushOut, orientation_ * kLocalX) >= 0.0f ? 1.0f : -1.0f;
+      scrapeFlinch_ = clamp(sideSign * (0.45f + 0.55f * scrapeStrength_), -1.0f, 1.0f);
+      scrapeBarKick_ = -sideSign * 0.09f * scrapeStrength_;
+      ++scrapeSerial_;
+    }
+  }
 
   // Kill the velocity into the surface and keep the rest, so a glancing blow
   // scrubs speed along the trunk instead of stopping the bike dead.
@@ -381,6 +508,14 @@ bool Bike::judgeTouchdown(const glm::vec3& surfaceNormal, bool hadContact,
                           float impactSpeed) {
   LandingSample sample;
   sample.impactSpeed = std::max(impactSpeed, 0.0f);
+  // Residual spin at touchdown. Once the wheels are down, updateOrientation has
+  // already settled the chassis and zeroed angularVelocity_, so a wheels-down
+  // touchdown reads the settled rate and factor 3b stays as conservative as it
+  // ever was. No member may be added to stash the pre-settle spin (bike.hpp is
+  // frozen), so there is no live source left to read here. A side-landing crash
+  // is judged while still airborne, where this *is* the live chassis rate and
+  // 3b can still fire. The crash handoff carries the real detachment spin in
+  // beginTumble(), sourced from the tumble axis the wreck is actually given.
   sample.spinRate = glm::length(angularVelocity_);
 
   const glm::vec3 chassisUp = up();
@@ -395,7 +530,14 @@ bool Bike::judgeTouchdown(const glm::vec3& surfaceNormal, bool hadContact,
 
   const LandingVerdict verdict = judgeLanding(sample);
   lastLandingImpact_ = sample.impactSpeed;
-  if (verdict.crash) beginTumble();
+  if (verdict.crash) {
+    // The rule, not beginTumble, is the only place that knows *why* the crash
+    // fired and *which* normal it was judged against; park both for the one
+    // call into beginTumble, which takes no arguments (bike.hpp is frozen).
+    g_pendingCrash.factor = static_cast<int>(verdict.factor);
+    g_pendingCrash.contactNormal = surfaceNormal;
+    beginTumble();
+  }
   (void)hadContact;
   return verdict.crash;
 }
@@ -417,15 +559,63 @@ void Bike::beginTumble() {
   }
   tumbleSpin_ = bike::kTumbleSpin;
 
-  // Hand the fall to Jolt when there is a world under the bike: the wreck and
-  // the rider become two dynamic boxes thrown with the momentum the crash
-  // arrived with, and where they end up is then the physics' business. The
-  // scripted tumble below stays as the fallback for a bike with no world (the
-  // headless self-test drives one), so nothing here is on a critical path.
+  // The chassis-to-world transform the rider leaves from. Deliberately 1:1 with
+  // the world (no model scale): the physics never shrinks, only the drawn mesh
+  // does - see bikeFrameMatrix. The rig is spawned in the exact pose the rider
+  // crashed in, so the first simulated frame equals the last drawn one.
+  const glm::mat4 chassisToWorld =
+      glm::translate(glm::mat4(1.0f), position_) * glm::mat4_cast(orientation_);
+
+  // --- Fill the one crash event -------------------------------------------
+  // Done here, on the member, *before* anything below is zeroed, and
+  // unconditionally (not just under the world), so the headless self-test sees
+  // the same event the game does. Every consumer - camera, audio, particles,
+  // ragdoll - reads these exact numbers instead of re-deriving its own.
+  const bool fromObstacle = g_pendingCrash.fromObstacle;
+  const SurfaceType surface = classifyCrashSurface(fromObstacle, position_);
+
+  crashEvent_.simTick = g_simTick;
+  crashEvent_.factor = g_pendingCrash.factor;
+  crashEvent_.impactSpeed = lastLandingImpact_;
+  // Momentum spread over the contact time is the force the hit delivered, in N.
+  crashEvent_.impactForce =
+      lastLandingImpact_ * bike::kMass / bike::kCrashContactTime;
+  // The bike is about to be spun end-over-end at exactly this rate, so the
+  // rider and the wreck finally leave with one shared rotation instead of the
+  // rider arriving with whatever the settled chassis was carrying (zero).
+  crashEvent_.spinRate = bike::kTumbleSpin;
+  crashEvent_.contactPoint =
+      wheels_[0].grounded ? wheels_[0].contactPoint
+                          : (wheels_[1].grounded ? wheels_[1].contactPoint : position_);
+  // The exact normal the rule judged with, not the wheel-aggregated ground
+  // normal: the obstacle's push-out for a scenery hit, the landing normal for
+  // a wheels-down one.
+  crashEvent_.contactNormal = g_pendingCrash.contactNormal;
+  crashEvent_.bikeLinearVelocity = velocity_;
+  crashEvent_.bikeAngularVelocity = tumbleAxis_ * bike::kTumbleSpin;
+  crashEvent_.bikeUp = up();
+  crashEvent_.surface = surface;
+  crashEvent_.surfaceType = static_cast<int>(surface);
+  crashEvent_.chassisToWorld = chassisToWorld;
+  ++crashSerial_;
+
+  // The event has consumed the pending crash; clear it so it can never leak
+  // into the next step's judgement.
+  g_pendingCrash = PendingCrash{};
+
+  // Seed each wheel with the ground speed it actually had at the bail, so the
+  // tyres whir down from real speed in stepTumble instead of being wound up.
+  const float bailSpin = forwardSpeed() / bike::kWheelRadius;
+  wheels_[0].spinRate = bailSpin;
+  wheels_[1].spinRate = bailSpin;
+
+  // Hand the fall to Jolt when there is a world under the bike. The wreck box
+  // stands in for the *bike*; the *rider* is sixteen separate bodies - never a
+  // single box. Every one of them is thrown with the exact velocity the bike
+  // arrived with, so the crash reads as a person coming off rather than a crate.
+  // The scripted tumble below stays as the fallback for a bike with no world
+  // (the headless self-test drives one), so nothing here is on a critical path.
   if (world_ != nullptr) {
-    const glm::vec3 seat =
-        position_ +
-        orientation_ * glm::vec3(0.0f, bike::kBodySeatUp, -bike::kBodySeatBack);
     const glm::vec3 spin = tumbleAxis_ * bike::kWreckSpin;
 
     wreckHandle_ = world_->addDynamicBox(
@@ -433,16 +623,21 @@ void Bike::beginTumble() {
         glm::vec3(bike::kWreckHalfX, bike::kWreckHalfY, bike::kWreckHalfZ),
         tumbleVelocity_, spin);
 
-    glm::vec3 bodyVelocity = tumbleVelocity_;
-    bodyVelocity.y += bike::kRagdollUpKick;
-    bodyHandle_ = world_->addDynamicBox(
-        seat, orientation_,
-        glm::vec3(bike::kBodyHalfX, bike::kBodyHalfY, bike::kBodyHalfZ),
-        bodyVelocity, tumbleAxis_ * bike::kBodySpin);
+    std::vector<LimbSpawn> limbs;
+    std::vector<JointSpawn> joints;
+    buildRiderRagdoll(chassisToWorld, pedalPayload(), crashEvent_, limbs, joints);
 
-    ragdoll_ = wreckHandle_ >= 0 && bodyHandle_ >= 0;
-    riderPosition_ = seat;
-    riderOrientation_ = orientation_;
+    ragdollHandle_ = world_->addRagdoll(limbs, joints);
+    ragdoll_ = wreckHandle_ >= 0 && ragdollHandle_ >= 0;
+
+    // Seed the read-back poses from the spawn so the very first drawn crash
+    // frame is the pose the physics started from, not a stale one.
+    if (ragdoll_) {
+      for (int i = 0; i < kRigSegmentCount; ++i) {
+        limbPosition_[i] = limbs[static_cast<size_t>(i)].position;
+        limbOrientation_[i] = limbs[static_cast<size_t>(i)].rotation;
+      }
+    }
   }
 
   velocity_ = glm::vec3(0.0f);
@@ -459,18 +654,26 @@ void Bike::stepTumble(float dt) {
   crashTimer_ += dt;
 
   if (ragdoll_) {
-    // The world owns the fall now. Read the two bodies back so the camera and
-    // the models follow the physics instead of a script.
+    // The world owns the fall now. Read the wreck and every one of the sixteen
+    // limb bodies back so the camera and the models follow the physics instead
+    // of a script.
     glm::vec3 wreckPosition;
     glm::quat wreckRotation;
     if (world_->bodyTransform(wreckHandle_, wreckPosition, wreckRotation)) {
       position_ = wreckPosition;
       orientation_ = wreckRotation;
     }
-    world_->bodyTransform(bodyHandle_, riderPosition_, riderOrientation_);
+    for (int i = 0; i < kRigSegmentCount; ++i) {
+      glm::vec3 limbPos;
+      glm::quat limbRot;
+      if (world_->ragdollTransform(ragdollHandle_, i, limbPos, limbRot)) {
+        limbPosition_[i] = limbPos;
+        limbOrientation_[i] = limbRot;
+      }
+    }
 
     for (WheelState& w : wheels_) {
-      w.spinRate = damp(w.spinRate, 6.0f, 1.5f, dt);
+      w.spinRate = damp(w.spinRate, 0.0f, bike::kCrashWheelSpinDamp, dt);
       w.spinAngle += w.spinRate * dt;
     }
 
@@ -499,7 +702,7 @@ void Bike::stepTumble(float dt) {
   orientation_ = glm::normalize(tumble * orientation_);
 
   for (WheelState& w : wheels_) {
-    w.spinRate = damp(w.spinRate, 6.0f, 1.5f, dt);
+    w.spinRate = damp(w.spinRate, 0.0f, bike::kCrashWheelSpinDamp, dt);
     w.spinAngle += w.spinRate * dt;
   }
 
@@ -642,6 +845,7 @@ void Bike::pushAward(const TrickAward& award) {
 
 void Bike::step(const BikeInput& input, float dt) {
   if (dt <= 0.0f) return;
+  ++g_simTick;  // fixed-step index, carried on every crash event
   if (input.reset) {
     reset(spawnPosition_, spawnYaw_);
     return;
@@ -689,7 +893,13 @@ void Bike::step(const BikeInput& input, float dt) {
   }
 
   // Wheels just left the ground: this is where the trick counting starts.
-  if (!wasAirborne && airborne_) beginAirTracking();
+  if (!wasAirborne && airborne_) {
+    beginAirTracking();
+    if (speed() > 4.5f && jumpPop_ < 0.25f) {
+      jumpPop_ = 0.65f;
+      ++jumpSerial_;
+    }
+  }
 
   // --- 2. Traction plane ---------------------------------------------------
   const glm::vec3 groundUp =
@@ -746,8 +956,7 @@ void Bike::step(const BikeInput& input, float dt) {
 
     // ...and the dirt takes the surplus back as rolling resistance.
     accel += groundFwd *
-             (-bike::kRollResist * (1.0f + steep * bike::kSlopeRollGain) * vF /
-              bike::kMass);
+             (-bike::kRollResist * (1.0f + steep * bike::kSlopeRollGain) * vF / bike::kMass);
 
     // Past the grip slope the fall line pulls the bike down on top of the
     // gravity it already feels. That is what makes a steep face something the
@@ -790,6 +999,10 @@ void Bike::step(const BikeInput& input, float dt) {
       // speedo every hop.
       const float reach = clamp01(1.0f - std::abs(vF) / bike::kJumpForwardFadeSpeed);
       velocity_ += groundFwd * (bike::kJumpForward * preloadCharge_ * reach);
+      jumpPop_ = clamp01(0.45f + 0.55f * preloadCharge_);
+      lastSuspensionStroke_ = preloadCharge_;
+      ++jumpSerial_;
+      ++suspensionSerial_;
     }
     preloadCharge_ = 0.0f;
   }
@@ -823,6 +1036,14 @@ void Bike::step(const BikeInput& input, float dt) {
   // Trees and rocks are the only thing here the heightfield cannot see, so the
   // step is trimmed against them on the way through.
   position_ += clampMotion(velocity_ * dt);
+
+  // A hard obstacle hit runs the landing rule, which may just have called the
+  // crash. Nothing below applies to a bike that is now tumbling, so end the
+  // step the same way the landing path does.
+  if (state_ == RideState::kTumbling) {
+    discardPending();
+    return;
+  }
 
   // --- 5. Steering ---------------------------------------------------------
   {
@@ -878,9 +1099,65 @@ void Bike::step(const BikeInput& input, float dt) {
   // --- 8. Wheels -----------------------------------------------------------
   for (int i = 0; i < 2; ++i) {
     WheelState& w = wheels_[i];
-    const float targetSpin = airborne_ ? w.spinRate : vF / bike::kWheelRadius;
+    float targetSpin = airborne_ ? w.spinRate : vF / bike::kWheelRadius;
+    // Rear wheel drags/skids visually under heavy braking while the front rolls.
+    if (i == 0 && !airborne_ && brakingFactor_ > 0.45f) {
+      targetSpin *= clamp01(1.0f - (brakingFactor_ - 0.35f) * 1.25f);
+    }
     w.spinRate = damp(w.spinRate, targetSpin, airborne_ ? 0.35f : 22.0f, dt);
     w.spinAngle += w.spinRate * dt;
+  }
+
+  // --- 8b. Cranks & rider animation channels -------------------------------
+  {
+    const bool pedalling = hadContact && !airborne_ && throttle > 0.0f;
+    if (pedalling) {
+      const float cadence = std::abs(vF) / rig::kDevPerCrankRev * 60.0f;
+      pedalRPM_ = clamp(cadence, rig::kCadenceMin, rig::kCadenceMax);
+    } else {
+      pedalRPM_ = damp(pedalRPM_, 0.0f, rig::kCadenceFreewheel, dt);
+    }
+    crankAngle_ += (pedalRPM_ / 60.0f) * (2.0f * kPi) * dt;
+    if (crankAngle_ > 2.0f * kPi) crankAngle_ -= 2.0f * kPi;
+    if (crankAngle_ < 0.0f) crankAngle_ += 2.0f * kPi;
+
+    // When coasting downhill or airborne, riders level their pedals horizontally
+    // (crankAngle = pi/2 or 3*pi/2, where cos(a) == 0) in MTB attack stance.
+    if (!pedalling && pedalRPM_ < 6.0f && (std::abs(vF) > 2.5f || airborne_)) {
+      const float d1 = std::abs(crankAngle_ - 0.5f * kPi);
+      const float d2 = std::abs(crankAngle_ - 1.5f * kPi);
+      const float levelTarget = (d1 <= d2) ? (0.5f * kPi) : (1.5f * kPi);
+      crankAngle_ = damp(crankAngle_, levelTarget, 4.5f, dt);
+    }
+
+    brakingFactor_ = throttle < 0.0f ? clamp01(-throttle)
+                                     : damp(brakingFactor_, 0.0f, 6.0f, dt);
+
+    // Smooth visual rider animation envelopes (purely visual; physics untouched).
+    tuckSmooth_ = damp(tuckSmooth_, tucked_ ? 1.0f : 0.0f, 9.5f, dt);
+    jumpPop_ = damp(jumpPop_, 0.0f, 5.5f, dt);
+    landingSquat_ = damp(landingSquat_, 0.0f, 6.2f, dt);
+    tunnelDuck_ = damp(tunnelDuck_, underTunnelCover_ ? 1.0f : 0.0f, 8.5f, dt);
+    gatePulse_ = std::max(0.0f, gatePulse_ - dt * 2.2f);
+    scrapeFlinch_ = damp(scrapeFlinch_, 0.0f, 6.5f, dt);
+    scrapeBarKick_ = damp(scrapeBarKick_, 0.0f, 14.0f, dt);
+
+    const float targetAirRoll = airborne_ ? clamp(input.roll, -1.0f, 1.0f) : 0.0f;
+    const float targetAirPitch = airborne_ ? clamp(input.pitch, -1.0f, 1.0f) : 0.0f;
+    airRollAnim_ = damp(airRollAnim_, targetAirRoll, 7.5f, dt);
+    airPitchAnim_ = damp(airPitchAnim_, targetAirPitch, 7.5f, dt);
+
+    // Stone / stair / rough-drop chatter vibration on bars, fork and forearms.
+    const bool roughRide =
+        !airborne_ && std::abs(vF) > 3.5f && (onRockSurface_ || maxWheelTravelRate_ > 1.05f);
+    const float chatterTarget =
+        roughRide ? clamp01(std::max(onRockSurface_ ? 0.75f : 0.0f,
+                                     maxWheelTravelRate_ / 3.5f) *
+                            clamp01(std::abs(vF) / 10.0f))
+                  : 0.0f;
+    chatterAmp_ = damp(chatterAmp_, chatterTarget, 12.0f, dt);
+    chatterPhase_ += (38.0f + 18.0f * clamp01(std::abs(vF) / 20.0f)) * dt;
+    if (chatterPhase_ > 2.0f * kPi) chatterPhase_ -= 2.0f * kPi;
   }
 
   updateOrientation(input, dt);
@@ -948,6 +1225,7 @@ void Bike::step(const BikeInput& input, float dt) {
       // how hard it came down, which the pitch spring then settles out.
       pitchOffsetRate_ += clamp01(closing / bike::kLandingHeavyImpact) *
                           bike::kLandingPitchKick;
+      landingSquat_ = std::max(landingSquat_, clamp01(closing / 8.5f));
     }
   }
 

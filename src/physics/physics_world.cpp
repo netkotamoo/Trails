@@ -1,7 +1,11 @@
 #include "physics/physics_world.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <thread>
+
+#include "core/config.hpp"
 
 #ifdef _MSC_VER
 #pragma warning(push, 0)
@@ -12,13 +16,20 @@
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Core/JobSystemThreadPool.h>
 #include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/Physics/PhysicsSettings.h>
+#include <Jolt/Physics/Body/Body.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Body/BodyInterface.h>
+#include <Jolt/Physics/Collision/ContactListener.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/Shape.h>
 #include <Jolt/Physics/Collision/ShapeCast.h>
+#include <Jolt/Physics/Constraints/Constraint.h>
+#include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
+#include <Jolt/Core/Reference.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Geometry/IndexedTriangle.h>
 #include <Jolt/Math/Float3.h>
@@ -101,6 +112,95 @@ class ObstacleLayerFilter final : public ObjectLayerFilter {
   bool ShouldCollide(ObjectLayer inLayer) const override { return inLayer == kObstacle; }
 };
 
+// --- Limb-impact capture ------------------------------------------------------
+/** A ragdoll limb carries its RigSegment index in the low word of its body user
+ *  data, tagged in the high word so the wreck box - which shares the ragdoll
+ *  layer but is not a limb - can never be mistaken for one. */
+constexpr uint64 kRagdollLimbTag = 0x52414744ULL << 32;  // "RAGD" in the high word
+constexpr uint64 kRagdollLimbIndexMask = 0xFFFFFFFFULL;  // the low word is the index
+
+/** Write the tagged segment index into a limb's creation settings. */
+void tagRagdollLimb(BodyCreationSettings& io, uint32 inSegment) {
+  io.mUserData = kRagdollLimbTag | static_cast<uint64>(inSegment);
+}
+
+/** Recover a ragdoll limb's segment index, or false if the body is not a limb. */
+bool ragdollLimbIndex(const Body& inBody, int& outIndex) {
+  const uint64 data = inBody.GetUserData();
+  if ((data & ~kRagdollLimbIndexMask) != kRagdollLimbTag) return false;
+  outIndex = static_cast<int>(data & kRagdollLimbIndexMask);
+  return true;
+}
+
+/** Only impacts at least this fast are worth a sound, in m/s. A limb brushing
+ *  its neighbour as the body settles is silent; a knee driven into an elbow by
+ *  a real tumble is not. */
+constexpr float kLimbImpactSpeedThreshold = 1.5f;  // m/s
+
+/** Hard cap on impacts captured per step. A pile-up can generate hundreds of
+ *  limb-limb manifolds in one substep; the audio layer only ever wants a few,
+ *  and the cap keeps the capture buffer fixed-size and allocation-free. */
+constexpr uint32 kMaxLimbImpacts = 32;
+
+/**
+ * Captures limb-against-limb impacts for the audio layer.
+ *
+ * The narrow phase runs on several solver threads at once, so OnContactAdded
+ * is called concurrently: impacts are staged in a fixed, lock-free buffer with
+ * an atomic append counter and copied into the public vector - single threaded
+ * - once the step has finished. Appending straight to the shared vector from
+ * the callback would be a data race, and a mutex would put a lock in the
+ * solver's hottest path.
+ */
+class RagdollImpactListener final : public ContactListener {
+ public:
+  RagdollImpactListener(std::array<LimbImpact, kMaxLimbImpacts>& inStaging,
+                        std::atomic<uint32>& inCount)
+      : staging_(inStaging), count_(inCount) {}
+
+  void OnContactAdded(const Body& inBody1, const Body& inBody2,
+                      const ContactManifold& inManifold,
+                      ContactSettings& ioSettings) override {
+    (void)ioSettings;
+
+    // A ragdoll limb hitting anything that is not itself a limb - the ground, a
+    // tree, the wreck - is the body's own per-limb impact, and that is exactly
+    // what the bone-impact foley is for. Limb-against-limb solving is off, so in
+    // practice only limb-vs-world reaches here; if it is ever switched on those
+    // contacts are captured too, since at least one body is a limb.
+    int limb1 = -1;
+    int limb2 = -1;
+    const bool isLimb1 = ragdollLimbIndex(inBody1, limb1);
+    const bool isLimb2 = ragdollLimbIndex(inBody2, limb2);
+    if (!isLimb1 && !isLimb2) return;  // neither body is a ragdoll limb
+    const int limb = isLimb1 ? limb1 : limb2;
+
+    // The manifold normal points from body 1 to body 2, so the closing speed is
+    // the relative velocity resolved onto it, positive while they approach.
+    const Vec3 relative =
+        inBody1.GetLinearVelocity() - inBody2.GetLinearVelocity();
+    const float approach = relative.Dot(inManifold.mWorldSpaceNormal);
+    if (approach < kLimbImpactSpeedThreshold) return;
+
+    const uint index = count_.fetch_add(1, std::memory_order_relaxed);
+    if (index >= kMaxLimbImpacts) return;  // cap: drop the overflow silently
+
+    LimbImpact& impact = staging_[index];
+    impact.limb = limb;
+    const RVec3 point = inManifold.GetWorldSpaceContactPointOn1(0);
+    impact.point = glm::vec3(static_cast<float>(point.GetX()),
+                             static_cast<float>(point.GetY()),
+                             static_cast<float>(point.GetZ()));
+    const Vec3 normal = inManifold.mWorldSpaceNormal;
+    impact.normal = glm::vec3(normal.GetX(), normal.GetY(), normal.GetZ());
+    impact.speed = approach;
+  }
+
+ private:
+  std::array<LimbImpact, kMaxLimbImpacts>& staging_;
+  std::atomic<uint32>& count_;
+};
+
 }  // namespace
 
 /** Leave one core for the render thread; never ask for fewer than one worker. */
@@ -109,7 +209,13 @@ int physicsThreadCount() {
   return hw > 1 ? static_cast<int>(hw - 1) : 1;
 }
 
+/** One crash's worth of articulated rider: sixteen bodies and their joints. */
 struct World::Impl {
+  struct Ragdoll {
+    std::vector<BodyID> bodies;
+    std::vector<Ref<Constraint>> joints;  // held so RemoveConstraint has a live ptr
+  };
+
   TempAllocatorImpl tempAllocator{8 * 1024 * 1024};
   JobSystemThreadPool jobSystem{JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers,
                                 physicsThreadCount()};
@@ -122,18 +228,37 @@ struct World::Impl {
   std::vector<BodyID> obstacles;  // every scenery mesh installed so far
   std::vector<BodyID> grounds;    // ridable-ground meshes, for the ragdoll to land on
   std::vector<BodyID> dynamics;   // ragdoll wrecks/bodies, addressed by handle
+  std::vector<Ragdoll> ragdolls;  // articulated riders, addressed by handle
+  // Impacts are staged here by the contact listener, which the solver calls from
+  // several threads; World::step copies them into World::limbImpacts_ once the
+  // step has finished and the staging buffer is quiescent.
+  std::array<LimbImpact, kMaxLimbImpacts> impactStaging;
+  std::atomic<uint32> impactStagingCount{0};
+  RagdollImpactListener contactListener{impactStaging, impactStagingCount};
   float accumulator = 0.0f;
 
   Impl() {
     system.Init(1024, 0, 1024, 1024, tables.broadPhase, broadPhaseFilter, tables.pairs);
     system.SetGravity(Vec3(0.0f, -9.81f, 0.0f));
     bodyInterface = &system.GetBodyInterface();
+
+    // A chain of sixteen jointed bodies needs more solver work than the ten-step
+    // default or the arms stretch off the torso under a hard landing.
+    PhysicsSettings settings = system.GetPhysicsSettings();
+    settings.mNumVelocitySteps = rig::kVelocitySteps;
+    settings.mNumPositionSteps = rig::kPairedSteps;
+    system.SetPhysicsSettings(settings);
+
+    // Watch the limbs' own contacts so a knee on an elbow can be heard.
+    system.SetContactListener(&contactListener);
   }
 };
 
 World::World() : impl_(nullptr) {
   acquireJolt();  // allocator, factory and type registry first...
   impl_ = std::make_unique<Impl>();  // ...then the world that depends on them
+  // Reserve up front so the per-step copy of captured impacts never allocates.
+  limbImpacts_.reserve(kMaxLimbImpacts);
 }
 
 World::~World() {
@@ -143,10 +268,22 @@ World::~World() {
 
 void World::step(float dt) {
   constexpr float kStep = 1.0f / 120.0f;
+  // Impacts accumulate across every substep - and across every fixed step in a
+  // frame - and are only cleared by clearRagdollImpacts(), which the app calls
+  // after it has drained them. Clearing here would discard all but the newest
+  // step's impacts, since the app drains just once per rendered frame.
   impl_->accumulator += dt;
   int steps = 0;
   while (impl_->accumulator >= kStep && steps < 8) {
+    // Reset the lock-free staging buffer before the solver can fill it.
+    impl_->impactStagingCount.store(0, std::memory_order_relaxed);
     impl_->system.Update(kStep, 1, &impl_->tempAllocator, &impl_->jobSystem);
+    // The solve is finished, so the staging buffer is quiescent: copy this
+    // substep's impacts (bounded) into the public, main-thread-only vector.
+    const uint32 produced = std::min(
+        impl_->impactStagingCount.load(std::memory_order_relaxed), kMaxLimbImpacts);
+    for (uint32 i = 0; i < produced && limbImpacts_.size() < kMaxLimbImpacts; ++i)
+      limbImpacts_.push_back(impl_->impactStaging[i]);
     impl_->accumulator -= kStep;
     ++steps;
   }
@@ -240,6 +377,38 @@ int World::addDynamicBox(const glm::vec3& position, const glm::quat& rotation,
       kRagdoll);
   settings.mFriction = 0.7f;
   settings.mRestitution = 0.12f;
+  // Damping lets a thrown wreck wind its tumble down and settle instead of
+  // grating along the ground; linear cast keeps a fast crash from stepping
+  // straight through thin scenery between two 1/120 s frames.
+  settings.mLinearDamping = 0.10f;
+  settings.mAngularDamping = 0.45f;
+  settings.mMotionQuality = EMotionQuality::LinearCast;
+  settings.mLinearVelocity = Vec3(velocity.x, velocity.y, velocity.z);
+  settings.mAngularVelocity = Vec3(angularVelocity.x, angularVelocity.y, angularVelocity.z);
+  const BodyID body = impl_->bodyInterface->CreateAndAddBody(settings, EActivation::Activate);
+  impl_->dynamics.push_back(body);
+  return static_cast<int>(impl_->dynamics.size()) - 1;
+}
+
+int World::addDynamicCapsule(const glm::vec3& position, const glm::quat& rotation,
+                             float halfHeight, float radius, const glm::vec3& velocity,
+                             const glm::vec3& angularVelocity) {
+  CapsuleShapeSettings shapeSettings(halfHeight, radius);
+  shapeSettings.SetEmbedded();
+  ShapeSettings::ShapeResult result = shapeSettings.Create();
+  if (result.HasError()) return -1;
+
+  BodyCreationSettings settings(
+      result.Get(), RVec3(position.x, position.y, position.z),
+      Quat(rotation.x, rotation.y, rotation.z, rotation.w), EMotionType::Dynamic,
+      kRagdoll);
+  settings.mFriction = 0.7f;
+  settings.mRestitution = 0.12f;
+  // Same damping and continuous casting as the wreck: the rider's tumble decays
+  // to a rest and a high-speed crash cannot tunnel through the ground or a rock.
+  settings.mLinearDamping = 0.10f;
+  settings.mAngularDamping = 0.45f;
+  settings.mMotionQuality = EMotionQuality::LinearCast;
   settings.mLinearVelocity = Vec3(velocity.x, velocity.y, velocity.z);
   settings.mAngularVelocity = Vec3(angularVelocity.x, angularVelocity.y, angularVelocity.z);
   const BodyID body = impl_->bodyInterface->CreateAndAddBody(settings, EActivation::Activate);
@@ -261,6 +430,143 @@ bool World::bodyTransform(int handle, glm::vec3& outPosition, glm::quat& outRota
   return true;
 }
 
+int World::addRagdoll(const std::vector<LimbSpawn>& limbs,
+                      const std::vector<JointSpawn>& joints) {
+  if (limbs.empty()) return -1;
+
+  Impl::Ragdoll ragdoll;
+  ragdoll.bodies.reserve(limbs.size());
+
+  // --- One body per limb, each with its own shape and its own mass ---------
+  for (size_t limbIndex = 0; limbIndex < limbs.size(); ++limbIndex) {
+    const LimbSpawn& limb = limbs[limbIndex];
+    ShapeSettings::ShapeResult result;
+    if (limb.capsule) {
+      CapsuleShapeSettings shape(limb.halfHeight, limb.radius);
+      result = shape.Create();
+    } else {
+      BoxShapeSettings shape(Vec3(limb.halfExtent.x, limb.halfExtent.y, limb.halfExtent.z));
+      result = shape.Create();
+    }
+    if (result.HasError()) {
+      // Roll back whatever was built so half a rider is never left behind.
+      for (const BodyID& id : ragdoll.bodies) {
+        impl_->bodyInterface->RemoveBody(id);
+        impl_->bodyInterface->DestroyBody(id);
+      }
+      return -1;
+    }
+
+    BodyCreationSettings settings(
+        result.Get(), RVec3(limb.position.x, limb.position.y, limb.position.z),
+        Quat(limb.rotation.x, limb.rotation.y, limb.rotation.z, limb.rotation.w),
+        EMotionType::Dynamic, kRagdoll);
+    settings.mFriction = rig::kFriction;
+    settings.mRestitution = rig::kRestitution;
+    settings.mLinearDamping = rig::kLinearDamping;
+    settings.mAngularDamping = rig::kAngularDamping;
+    // Continuous casting so a limb thrown at 25 m/s cannot tunnel the ground.
+    settings.mMotionQuality = EMotionQuality::LinearCast;
+    // Tag the limb with its RigSegment index so the impact listener can name
+    // it; the wreck box on the same layer carries no tag and is ignored.
+    tagRagdollLimb(settings, static_cast<uint32>(limbIndex));
+    // A limb that goes to sleep mid-tumble would hang frozen in the air while
+    // the rest of the body keeps falling. The rig is despawned on respawn, not
+    // slept, so no limb may ever sleep.
+    settings.mAllowSleeping = false;
+    // The ground is a triangle MeshShape, so a fast limb can catch on an
+    // internal triangle edge it should have slid over. Enhanced internal-edge
+    // removal suppresses those ghost contacts and is what keeps a limb from
+    // stopping dead on a smooth slope.
+    settings.mEnhancedInternalEdgeRemoval = true;
+    settings.mLinearVelocity = Vec3(limb.linearVelocity.x, limb.linearVelocity.y,
+                                    limb.linearVelocity.z);
+    settings.mAngularVelocity = Vec3(limb.angularVelocity.x, limb.angularVelocity.y,
+                                     limb.angularVelocity.z);
+    // The per-limb mass is the whole point of the rig, so it is set explicitly
+    // rather than left to the shape's density.
+    settings.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
+    settings.mMassPropertiesOverride.mMass = limb.mass;
+
+    const BodyID id = impl_->bodyInterface->CreateAndAddBody(settings, EActivation::Activate);
+    if (id.IsInvalid()) {
+      for (const BodyID& built : ragdoll.bodies) {
+        impl_->bodyInterface->RemoveBody(built);
+        impl_->bodyInterface->DestroyBody(built);
+      }
+      return -1;
+    }
+    ragdoll.bodies.push_back(id);
+  }
+
+  // --- One joint per parent/child pair -------------------------------------
+  for (const JointSpawn& joint : joints) {
+    if (joint.parent < 0 || joint.child < 0 ||
+        joint.parent >= static_cast<int>(ragdoll.bodies.size()) ||
+        joint.child >= static_cast<int>(ragdoll.bodies.size())) {
+      continue;
+    }
+    Body* parent = impl_->system.GetBodyLockInterface().TryGetBody(
+        ragdoll.bodies[static_cast<size_t>(joint.parent)]);
+    Body* child = impl_->system.GetBodyLockInterface().TryGetBody(
+        ragdoll.bodies[static_cast<size_t>(joint.child)]);
+    if (parent == nullptr || child == nullptr) continue;
+
+    SwingTwistConstraintSettings s;
+    s.mSpace = EConstraintSpace::WorldSpace;
+    s.mPosition1 = RVec3(joint.pivot.x, joint.pivot.y, joint.pivot.z);
+    s.mPosition2 = s.mPosition1;
+    s.mTwistAxis1 = Vec3(joint.twistAxis.x, joint.twistAxis.y, joint.twistAxis.z);
+    s.mTwistAxis2 = s.mTwistAxis1;
+    s.mPlaneAxis1 = Vec3(joint.planeAxis.x, joint.planeAxis.y, joint.planeAxis.z);
+    s.mPlaneAxis2 = s.mPlaneAxis1;
+    s.mSwingType = ESwingType::Cone;
+    s.mNormalHalfConeAngle = joint.swingCone;
+    s.mPlaneHalfConeAngle = joint.swingCone;
+    s.mTwistMinAngle = joint.twistMin;
+    s.mTwistMaxAngle = joint.twistMax;
+    // Angular friction per joint, scaled by the mass of the limb the joint
+    // carries. Jolt only applies this when a motor is off - which is exactly
+    // the case here - and it is what gives the assembled body substance: the
+    // joint resists being spun about, so the limbs hold their relationship
+    // instead of free-wheeling into a tangle. Clamped so the heavy torso and
+    // hip joints (which carry the most mass) still let the body fold rather
+    // than locking it rigid.
+    const float carriedMass = limbs[static_cast<size_t>(joint.child)].mass;
+    s.mMaxFrictionTorque = std::clamp(rig::kJointFrictionPerKg * carriedMass,
+                                      rig::kJointFrictionMin, rig::kJointFrictionMax);
+
+    Ref<Constraint> constraint(static_cast<Constraint*>(s.Create(*parent, *child)));
+    impl_->system.AddConstraint(constraint);
+    ragdoll.joints.push_back(constraint);
+  }
+
+  impl_->ragdolls.push_back(std::move(ragdoll));
+  return static_cast<int>(impl_->ragdolls.size()) - 1;
+}
+
+bool World::ragdollTransform(int handle, int limb, glm::vec3& outPosition,
+                             glm::quat& outRotation) const {
+  if (handle < 0 || handle >= static_cast<int>(impl_->ragdolls.size())) return false;
+  const Impl::Ragdoll& ragdoll = impl_->ragdolls[static_cast<size_t>(handle)];
+  if (limb < 0 || limb >= static_cast<int>(ragdoll.bodies.size())) return false;
+  const BodyID id = ragdoll.bodies[static_cast<size_t>(limb)];
+  if (id.IsInvalid()) return false;
+
+  const RVec3 p = impl_->bodyInterface->GetCenterOfMassPosition(id);
+  const Quat r = impl_->bodyInterface->GetRotation(id);
+  outPosition = glm::vec3(static_cast<float>(p.GetX()), static_cast<float>(p.GetY()),
+                          static_cast<float>(p.GetZ()));
+  outRotation = glm::quat(static_cast<float>(r.GetW()), static_cast<float>(r.GetX()),
+                          static_cast<float>(r.GetY()), static_cast<float>(r.GetZ()));
+  return true;
+}
+
+int World::ragdollLimbCount(int handle) const {
+  if (handle < 0 || handle >= static_cast<int>(impl_->ragdolls.size())) return 0;
+  return static_cast<int>(impl_->ragdolls[static_cast<size_t>(handle)].bodies.size());
+}
+
 void World::clearDynamics() {
   for (const BodyID& id : impl_->dynamics) {
     if (id.IsInvalid()) continue;
@@ -268,6 +574,21 @@ void World::clearDynamics() {
     impl_->bodyInterface->DestroyBody(id);
   }
   impl_->dynamics.clear();
+
+  // A ragdoll's joints must come off before its bodies are destroyed.
+  for (Impl::Ragdoll& ragdoll : impl_->ragdolls) {
+    for (Ref<Constraint>& joint : ragdoll.joints) {
+      if (joint != nullptr) impl_->system.RemoveConstraint(joint);
+    }
+    ragdoll.joints.clear();
+    for (const BodyID& id : ragdoll.bodies) {
+      if (id.IsInvalid()) continue;
+      impl_->bodyInterface->RemoveBody(id);
+      impl_->bodyInterface->DestroyBody(id);
+    }
+    ragdoll.bodies.clear();
+  }
+  impl_->ragdolls.clear();
 }
 
 SphereCast World::castSphere(const glm::vec3& centre, float radius,

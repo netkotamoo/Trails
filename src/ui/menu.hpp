@@ -37,6 +37,8 @@ enum class MenuAction : int {
   kVolumesChanged,
   kVsyncChanged,
   kDifficultyChanged,
+  kGraphicsChanged,  // POTATO / LOW / MEDIUM / HIGH preset changed
+  kRiderChanged,     // the player picked a different baked rider outfit
 };
 
 /** Everything the screens need to draw and to remember. */
@@ -60,7 +62,10 @@ struct UiState {
   // --- Settings -------------------------------------------------------
   float volumes[3] = {1.0f, 1.0f, 1.0f};  // master, effects, ambient
   int difficulty = 2;                     // trails::tuning::Level
+  int graphicsPreset = 1;                 // trails::GraphicsPreset (default LOW)
   bool vsync = true;
+  /** Which baked rider outfit is worn: an index into assets/rider_0*.rdr. */
+  int riderOutfit = 0;
 
   /** True while a gamepad is driving the controls, for the hint wording. */
   bool gamepad = false;

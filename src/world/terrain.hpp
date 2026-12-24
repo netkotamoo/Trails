@@ -4,6 +4,7 @@
 
 #include <glm/glm.hpp>
 
+#include "core/crash_event.hpp"
 #include "render/mesh.hpp"
 
 namespace trails::terrain {
@@ -54,6 +55,18 @@ float height(float x, float z);
 
 /** Surface normal from central differences. */
 glm::vec3 normal(float x, float z);
+
+/**
+ * Classifies the riding surface at (x, z): dirt, grass, rock, timber bridge /
+ * wooden wallride, or gravel. Drives rolling loops, stone chatter and dust.
+ */
+SurfaceType surfaceAt(float x, float z);
+
+/**
+ * True while world point (x, y, z) sits underneath an overhead wooden tunnel,
+ * covered timber bridge roof, chalet overhang or trail shed portal.
+ */
+bool underWoodenCover(float x, float y, float z);
 
 /** Builds the ridable surface mesh, coloured per vertex. */
 void buildMesh(MeshData& out);
@@ -118,6 +131,12 @@ const TrackRoute& trackRoute();
  * never ridden on, exactly like the scenery.
  */
 void buildCheckpointMesh(const TrackRoute& route, MeshData& out);
+
+/**
+ * Builds visual timber tunnel / covered-shed structures on parks without an
+ * authored covered bridge so passingtrough 1/2 has a physical wooden roof.
+ */
+void buildTunnelMesh(MeshData& out);
 
 struct RayHit {
   bool hit = false;

@@ -120,6 +120,14 @@ struct RideableTri {
   float invArea = 0.0f;
 };
 
+struct CoverBox {
+  float minX = 0.0f;
+  float maxX = 0.0f;
+  float minZ = 0.0f;
+  float maxZ = 0.0f;
+  float roofY = 0.0f;
+};
+
 struct BakedMap {
   bool attempted = false;  // a failed decode is not retried on every query
   bool loaded = false;
@@ -143,6 +151,7 @@ struct BakedMap {
   std::vector<mapfmt::DecorationVertex> rideable; // TSL3: rideable bridges/ramps/decks
   std::vector<mapfmt::DecorationVertex> visual;   // TSL3: pass-through visual markers
   std::vector<RideableTri> rideableTris;          // up-facing rideable deck triangles
+  std::vector<CoverBox> coverBoxes;               // overhead roof triangles (covered bridges/tunnels)
   std::vector<mapfmt::RouteStop> route;           // TSL2/TSL3: cairns then finish
 };
 
@@ -323,6 +332,62 @@ BakedMap decodeBaked(const mapblob::Blob& blob) {
       tri.maxZ = std::max(a.z, std::max(b.z, c.z)) + 0.02f;
       tri.invArea = 1.0f / area;
       out.rideableTris.push_back(tri);
+    }
+  }
+
+  // Index overhead non-foliage roof triangles in scenery (covered timber
+  // bridges, chalet overhangs, finish arches) so underWoodenCover() is instant.
+  if (!out.scenery.empty()) {
+    const float invScale = 1.0f / out.decorationScale;
+    const auto gridFloor = [&](float wx, float wz) {
+      const float fx =
+          math::clamp((wx - out.originX) / out.stepX, 0.0f, static_cast<float>(out.gridX - 1));
+      const float fz =
+          math::clamp((wz - out.originZ) / out.stepZ, 0.0f, static_cast<float>(out.gridZ - 1));
+      const size_t row =
+          static_cast<size_t>(static_cast<int>(fz)) * static_cast<size_t>(out.gridX);
+      return out.heights[row + static_cast<size_t>(static_cast<int>(fx))];
+    };
+
+    for (size_t t = 0; t + 2 < out.scenery.size(); t += 3) {
+      const mapfmt::DecorationVertex& va = out.scenery[t + 0];
+      const mapfmt::DecorationVertex& vb = out.scenery[t + 1];
+      const mapfmt::DecorationVertex& vc = out.scenery[t + 2];
+      // Skip green pine foliage so tree canopies never count as wooden tunnels.
+      if (va.g > va.r + 10 && va.g > va.b + 10) continue;
+
+      const glm::vec3 a(va.x * invScale, va.y * invScale, va.z * invScale);
+      const glm::vec3 b(vb.x * invScale, vb.y * invScale, vb.z * invScale);
+      const glm::vec3 c(vc.x * invScale, vc.y * invScale, vc.z * invScale);
+      const glm::vec3 rawN = glm::cross(b - a, c - a);
+      const float len = glm::length(rawN);
+      if (len < 1e-5f) continue;
+      // Roof/ceiling planks have a substantial vertical normal component (|ny| > 0.35)
+      // and span horizontally rather than standing as thin vertical posts.
+      if (std::abs(rawN.y / len) < 0.35f) continue;
+      const float spanX = std::max({a.x, b.x, c.x}) - std::min({a.x, b.x, c.x});
+      const float spanZ = std::max({a.z, b.z, c.z}) - std::min({a.z, b.z, c.z});
+      if (spanX < 0.6f && spanZ < 0.6f) continue;
+
+      const float cx = (a.x + b.x + c.x) * (1.0f / 3.0f);
+      const float cy = (a.y + b.y + c.y) * (1.0f / 3.0f);
+      const float cz = (a.z + b.z + c.z) * (1.0f / 3.0f);
+      float floorY = gridFloor(cx, cz);
+      for (const RideableTri& rt : out.rideableTris) {
+        if (cx >= rt.minX && cx <= rt.maxX && cz >= rt.minZ && cz <= rt.maxZ) {
+          floorY = std::max(floorY, (rt.a.y + rt.b.y + rt.c.y) * (1.0f / 3.0f));
+        }
+      }
+      const float clearance = cy - floorY;
+      if (clearance >= 2.2f && clearance <= 9.5f) {
+        CoverBox box;
+        box.minX = std::min({a.x, b.x, c.x}) - 0.5f;
+        box.maxX = std::max({a.x, b.x, c.x}) + 0.5f;
+        box.minZ = std::min({a.z, b.z, c.z}) - 0.5f;
+        box.maxZ = std::max({a.z, b.z, c.z}) + 0.5f;
+        box.roofY = cy;
+        out.coverBoxes.push_back(box);
+      }
     }
   }
 
@@ -550,16 +615,16 @@ bool insideMapBounds(float x, float z, float margin) {
 TrackRoute deriveTrack() {
   TrackRoute route;
 
+  // March down the fall line. The heading eases onto the steepest descent, so
+  // the path follows the shape of the hill instead of a straight line drawn
+  // across it. It stops at the edge of the map, or when the ground goes flat -
+  // which is the run-out, and therefore the bottom.
   const glm::vec3 spawn = spawnPoint();
   const float startYaw = spawnYaw();
   glm::vec3 heading(std::sin(startYaw), 0.0f, std::cos(startYaw));
   if (glm::dot(heading, heading) < 1e-6f) heading = glm::vec3(0.0f, 0.0f, 1.0f);
   heading = glm::normalize(heading);
 
-  // March down the fall line. The heading eases onto the steepest descent, so
-  // the path follows the shape of the hill instead of a straight line drawn
-  // across it. It stops at the edge of the map, or when the ground goes flat -
-  // which is the run-out, and therefore the bottom.
   std::vector<glm::vec3> path;
   path.push_back(spawn);
   glm::vec3 p = spawn;
@@ -744,6 +809,134 @@ glm::vec3 normal(float x, float z) {
   return glm::normalize(glm::vec3(-dhx / (2.0f * e), 1.0f, -dhz / (2.0f * e)));
 }
 
+namespace {
+
+/** Procedural timber tunnel shed pose for maps without an authored covered bridge. */
+struct TimberShed {
+  bool valid = false;
+  glm::vec3 center{0.0f};
+  float yaw = 0.0f;
+  float halfWidth = 3.9f;
+  float halfLength = 3.4f;
+  float roofHeight = 3.65f;
+};
+
+TimberShed mapTimberShed(MapId id) {
+  TimberShed shed;
+  if (id == MapId::kDownhill) {
+    const TrackRoute& r = trackRoute();
+    if (r.valid && !r.checkpoints.empty()) {
+      // Place the covered timber trail shed along the run between Cairn 1 and 2.
+      const TrackStop& a = r.checkpoints[0];
+      const TrackStop& b = r.checkpoints.size() > 1 ? r.checkpoints[1] : r.finish;
+      const glm::vec3 mid = (a.position + b.position) * 0.5f;
+      shed.valid = true;
+      shed.center = glm::vec3(mid.x, height(mid.x, mid.z), mid.z);
+      shed.yaw = a.yaw;
+    }
+  } else if (id == MapId::kSlopestyle) {
+    const glm::vec3 sp = spawnPoint();
+    const float yaw = spawnYaw();
+    const glm::vec3 fwd(std::sin(yaw), 0.0f, std::cos(yaw));
+    const glm::vec3 pos = sp + fwd * 18.0f;
+    shed.valid = true;
+    shed.center = glm::vec3(pos.x, height(pos.x, pos.z), pos.z);
+    shed.yaw = yaw;
+  }
+  return shed;
+}
+
+}  // namespace
+
+SurfaceType surfaceAt(float x, float z) {
+  if (g_map == MapId::kHill) {
+    if (jumpBlend(x, z) > 0.35f) return SurfaceType::kDirt;
+    constexpr float eps = 2.0f;
+    const float dhx = height(x + eps, z) - height(x - eps, z);
+    const float dhz = height(x, z + eps) - height(x, z - eps);
+    const float slope = clamp01(std::sqrt(dhx * dhx + dhz * dhz) / (2.0f * eps * 1.6f));
+    if (slope > 0.64f) return SurfaceType::kRock;
+    if (slope > 0.30f) {
+      const float patch = valueNoise(x * 0.06f, z * 0.06f) * 0.5f + 0.5f;
+      return patch > 0.62f ? SurfaceType::kGravel : SurfaceType::kDirt;
+    }
+    return SurfaceType::kGrass;
+  }
+
+  const BakedMap& m = baked(g_map);
+  if (!m.loaded) return SurfaceType::kDirt;
+
+  // 1. TSL3 rideable timber bridge / ramp / chalet decks are always wood.
+  const float groundY = sampleBaked(m, x, z);
+  float deckY = 0.0f;
+  glm::vec3 deckNormal;
+  if (sampleRideable(m, x, z, deckY, deckNormal) && deckY > groundY - 0.05f) {
+    return SurfaceType::kWood;
+  }
+
+  // 2. Classify off the baked sRGB surface cell and local steepness.
+  const int ix = std::clamp(
+      static_cast<int>(std::lround((x - m.originX) / m.stepX)), 0, m.gridX - 1);
+  const int iz = std::clamp(
+      static_cast<int>(std::lround((z - m.originZ) / m.stepZ)), 0, m.gridZ - 1);
+  const size_t cell =
+      (static_cast<size_t>(iz) * static_cast<size_t>(m.gridX) + static_cast<size_t>(ix)) * 3u;
+  const int r = static_cast<int>(m.colors[cell + 0]);
+  const int g = static_cast<int>(m.colors[cell + 1]);
+  const int b = static_cast<int>(m.colors[cell + 2]);
+
+  // Slopestyle's 3D_Wooden_Wallrides_Kickers_And_Bridges rasterised onto the
+  // grid carry warm amber timber sRGB ~(200, 139, 75).
+  if (r >= 178 && (r - b) >= 85 && (r - g) >= 32) {
+    return SurfaceType::kWood;
+  }
+
+  // Green shoulders and meadows.
+  if (g > r + 6 && g > b + 10) {
+    return SurfaceType::kGrass;
+  }
+
+  const glm::vec3 n = normal(x, z);
+  // Low-saturation neutral grey limestone/slate cells or steep rock chutes.
+  if ((std::abs(r - g) <= 16 && std::abs(g - b) <= 20 && r <= 190) || n.y < 0.73f) {
+    return SurfaceType::kRock;
+  }
+
+  // Bright sandy / crushed-stone gravel trail beds.
+  if (r >= 158 && g >= 138) {
+    return SurfaceType::kGravel;
+  }
+
+  return SurfaceType::kDirt;
+}
+
+bool underWoodenCover(float x, float y, float z) {
+  if (g_map != MapId::kHill) {
+    const BakedMap& m = baked(g_map);
+    for (const CoverBox& box : m.coverBoxes) {
+      if (x >= box.minX && x <= box.maxX && z >= box.minZ && z <= box.maxZ &&
+          y <= box.roofY + 0.4f && y >= box.roofY - 9.0f) {
+        return true;
+      }
+    }
+  }
+
+  const TimberShed shed = mapTimberShed(g_map);
+  if (shed.valid) {
+    const float dx = x - shed.center.x;
+    const float dz = z - shed.center.z;
+    const float c = std::cos(-shed.yaw);
+    const float s = std::sin(-shed.yaw);
+    const float localX = dx * c - dz * s;
+    const float localZ = dx * s + dz * c;
+    if (std::abs(localX) <= shed.halfWidth && std::abs(localZ) <= shed.halfLength &&
+        y <= shed.center.y + shed.roofHeight + 0.5f) {
+      return true;
+    }
+  }
+  return false;
+}
+
 RayHit raycast(const glm::vec3& origin, const glm::vec3& direction, float maxDistance) {
   RayHit result;
   const glm::vec3 dir = glm::normalize(direction);
@@ -918,8 +1111,6 @@ void buildCheckpointMesh(const TrackRoute& route, MeshData& out) {
     const glm::vec3 base = stop.position + side * track::kCairnOffset;
     float y = height(base.x, base.z);
 
-    // A stack of slate slabs, each a little smaller and turned a little from the
-    // one below, the way a pile put up by hand looks.
     constexpr int kSlabs = 6;
     for (int i = 0; i < kSlabs; ++i) {
       const float t = static_cast<float>(i) / static_cast<float>(kSlabs - 1);
@@ -933,13 +1124,11 @@ void buildCheckpointMesh(const TrackRoute& route, MeshData& out) {
       y += 2.0f * thick * 0.94f;
     }
 
-    // Cloth ribbon on the top, in the line's colour.
     builder.addBox(glm::vec3(base.x, y + 0.42f, base.z),
                    glm::vec3(0.06f, 0.42f, 0.02f), ribbon);
   };
 
-  // The start gate: two posts and a banner straddling the line at the spawn, so
-  // the run has a visible start as well as a clock that arms at it.
+  // The start gate: two posts and a banner straddling the line at the spawn.
   {
     const glm::vec3 spawn = spawnPoint();
     const float yaw = spawnYaw();
@@ -962,8 +1151,6 @@ void buildCheckpointMesh(const TrackRoute& route, MeshData& out) {
     builder.addBox(glm::vec3(right.x, rightY + postHeight * 0.5f, right.z),
                    glm::vec3(0.13f, postHeight * 0.5f, 0.13f), postColor);
 
-    // A cloth banner hung between the posts, in the line's colour. Its long
-    // axis is local X, which gateRot turns to face across the trail.
     const glm::vec3 mid = (left + right) * 0.5f;
     builder.addBox(glm::vec3(mid.x, (leftY + rightY) * 0.5f + postHeight - 0.30f, mid.z),
                    glm::vec3(half, 0.22f, 0.06f), gateRot, ribbon);
@@ -972,6 +1159,42 @@ void buildCheckpointMesh(const TrackRoute& route, MeshData& out) {
   for (const TrackStop& stop : route.checkpoints) cairn(stop);
   cairn(route.finish);
 
+  out = builder.take();
+}
+
+void buildTunnelMesh(MeshData& out) {
+  out.clear();
+  const TimberShed shed = mapTimberShed(g_map);
+  if (!shed.valid) return;
+
+  MeshBuilder builder;
+  const glm::vec3 timberDark = math::hexToLinear(0x5a3e28);
+  const glm::vec3 timberPlank = math::hexToLinear(0x8c5f38);
+
+  const glm::vec3 fwd(std::sin(shed.yaw), 0.0f, std::cos(shed.yaw));
+  glm::vec3 side = glm::cross(fwd, glm::vec3(0.0f, 1.0f, 0.0f));
+  if (glm::dot(side, side) < 1e-6f) side = glm::vec3(1.0f, 0.0f, 0.0f);
+  side = glm::normalize(side);
+  const glm::quat shedRot = glm::angleAxis(shed.yaw, glm::vec3(0.0f, 1.0f, 0.0f));
+
+  for (int iz = -1; iz <= 1; ++iz) {
+    for (int ix = -1; ix <= 1; ix += 2) {
+      const glm::vec3 p = shed.center + side * (static_cast<float>(ix) * shed.halfWidth) +
+                          fwd * (static_cast<float>(iz) * (shed.halfLength * 0.85f));
+      const float py = height(p.x, p.z);
+      builder.addBox(glm::vec3(p.x, py + shed.roofHeight * 0.5f, p.z),
+                     glm::vec3(0.14f, shed.roofHeight * 0.5f, 0.14f), shedRot, timberDark);
+    }
+  }
+  const float roofBaseY = shed.center.y + shed.roofHeight;
+  const glm::quat pitchL = shedRot * glm::angleAxis(0.24f, glm::vec3(0.0f, 0.0f, 1.0f));
+  const glm::quat pitchR = shedRot * glm::angleAxis(-0.24f, glm::vec3(0.0f, 0.0f, 1.0f));
+  const glm::vec3 roofL = shed.center - side * (shed.halfWidth * 0.52f);
+  const glm::vec3 roofR = shed.center + side * (shed.halfWidth * 0.52f);
+  builder.addBox(glm::vec3(roofL.x, roofBaseY + 0.25f, roofL.z),
+                 glm::vec3(shed.halfWidth * 0.58f, 0.09f, shed.halfLength), pitchL, timberPlank);
+  builder.addBox(glm::vec3(roofR.x, roofBaseY + 0.25f, roofR.z),
+                 glm::vec3(shed.halfWidth * 0.58f, 0.09f, shed.halfLength), pitchR, timberPlank);
   out = builder.take();
 }
 

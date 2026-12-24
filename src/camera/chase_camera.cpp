@@ -15,6 +15,16 @@ using math::clamp;
 using math::clamp01;
 using math::kPi;
 
+// --- Directional crash shake -------------------------------------------------
+// A crash throws the eye along the impact heading; the kick oscillates along
+// that heading and rattles across it, then dies away quadratically over the
+// duration addShake() was handed. Every number is modest on purpose: the shove
+// is a read-out of how hard the hit was, never a way to paper over the physics.
+constexpr float kDirShakeOmega      = 44.0f;  // rad/s, speed of the shove oscillation
+constexpr float kDirShakeJitterHz   = 21.0f;  // Hz, sideways rattle across the shove
+constexpr float kDirShakeAcrossGain = 0.45f;  // fraction of the shove felt sideways
+constexpr float kDirShakeAimGain    = 0.5f;   // how much the aim point follows the eye
+
 struct Pose {
   glm::vec3 position{0.0f};
   glm::vec3 lookTarget{0.0f};
@@ -23,6 +33,15 @@ struct Pose {
 /** The pose the camera would sit at right now if it had no inertia at all. */
 Pose idealPose(const Bike& bike, const glm::vec3& heading) {
   const glm::vec3 worldUp(0.0f, 1.0f, 0.0f);
+
+  // Follow the rider, not the machine. While he is on the bike the anchor is
+  // the bike itself, so the riding camera is exactly as it was; the moment a
+  // crash has thrown him onto the sixteen Jolt limbs the anchor becomes his own
+  // chest, so the camera keeps him centred through the tumble instead of
+  // staring at the wreck he left behind.
+  const glm::vec3 anchor =
+      bike.ragdollActive() ? bike.limbPosition(static_cast<int>(RigSegment::kChest))
+                           : bike.position();
 
   // The heading is already flat, so the camera sits level behind the rider and
   // does not nose-dive when the bike pitches.
@@ -36,11 +55,10 @@ Pose idealPose(const Bike& bike, const glm::vec3& heading) {
       glm::normalize(glm::mix(worldUp, bike.up(), 0.35f * clamp01(bike.up().y)));
 
   Pose pose;
-  pose.position =
-      bike.position() + up * camera::kHeight - forward * camera::kDistance;
+  pose.position = anchor + up * camera::kHeight - forward * camera::kDistance;
 
   // If the hill would come between the camera and the rider, pull it forward.
-  const glm::vec3 focus = bike.position() + up * 0.7f;
+  const glm::vec3 focus = anchor + up * 0.7f;
   const glm::vec3 toCamera = pose.position - focus;
   const float distance = glm::length(toCamera);
   if (distance > 1e-4f) {
@@ -52,8 +70,7 @@ Pose idealPose(const Bike& bike, const glm::vec3& heading) {
     }
   }
 
-  pose.lookTarget =
-      bike.position() + forward * camera::kLookAhead + up * camera::kLookHeight;
+  pose.lookTarget = anchor + forward * camera::kLookAhead + up * camera::kLookHeight;
   return pose;
 }
 
@@ -67,6 +84,11 @@ void ChaseCamera::reset(const Bike& bike) {
   fov_ = camera::kFovBase;
   shake_ = 0.0f;
   shakeTime_ = 0.0f;
+  // A fresh start must not inherit last run's crash kick.
+  shakeDir_ = glm::vec3(0.0f, 0.0f, 1.0f);
+  shakeDirMag_ = 0.0f;
+  shakeDirTime_ = 0.0f;
+  shakeDirDur_ = 0.0f;
 }
 
 glm::vec3 ChaseCamera::flatHeading(const Bike& bike, const glm::vec3& fallback) const {
@@ -119,6 +141,18 @@ void ChaseCamera::update(const Bike& bike, float dt) {
   shake_ *= std::exp(-camera::kShakeDecay * dt);
   if (shake_ < 1e-4f) shake_ = 0.0f;
   shakeTime_ += dt;
+
+  // The directional crash kick runs on its own clock and dies on its own
+  // duration, so an impact's shove lasts exactly as long as it was given to
+  // last regardless of framerate.
+  if (shakeDirMag_ > 0.0f) {
+    shakeDirTime_ += dt;
+    if (shakeDirTime_ >= shakeDirDur_) {
+      shakeDirMag_ = 0.0f;
+      shakeDirTime_ = 0.0f;
+      shakeDirDur_ = 0.0f;
+    }
+  }
 }
 
 CameraView ChaseCamera::view(float aspect) const {
@@ -135,6 +169,27 @@ CameraView ChaseCamera::view(float aspect) const {
     target += jitter * (shake_ * 0.14f);
   }
 
+  // The directional crash shove: an oscillation along the impact heading with a
+  // smaller rattle across it, riding a quadratic fall to zero over its life.
+  if (shakeDirMag_ > 0.0f && shakeDirDur_ > 1e-4f) {
+    const float u = clamp01(shakeDirTime_ / shakeDirDur_);
+    const float env = (1.0f - u) * (1.0f - u);
+
+    glm::vec3 along(shakeDir_.x, 0.0f, shakeDir_.z);
+    if (glm::dot(along, along) < 1e-6f) along = glm::vec3(0.0f, 0.0f, 1.0f);
+    along = glm::normalize(along);
+    glm::vec3 across = glm::cross(along, glm::vec3(0.0f, 1.0f, 0.0f));
+    if (glm::dot(across, across) < 1e-6f) across = glm::vec3(1.0f, 0.0f, 0.0f);
+    across = glm::normalize(across);
+
+    const float shove = std::sin(shakeDirTime_ * kDirShakeOmega);
+    const float rattle = math::valueNoise(shakeDirTime_ * kDirShakeJitterHz, 11.3f);
+    const glm::vec3 offset =
+        (along * shove + across * (rattle * kDirShakeAcrossGain)) * (shakeDirMag_ * env);
+    eye += offset;
+    target += offset * kDirShakeAimGain;
+  }
+
   camera.position = eye;
   camera.view = glm::lookAt(eye, target, glm::vec3(0.0f, 1.0f, 0.0f));
 
@@ -145,6 +200,19 @@ CameraView ChaseCamera::view(float aspect) const {
 
 void ChaseCamera::addShake(float amount) {
   shake_ = clamp(shake_ + amount, 0.0f, 1.0f);
+}
+
+void ChaseCamera::addShake(const glm::vec3& direction, float magnitude, float duration) {
+  if (magnitude <= 0.0f || duration <= 0.0f) return;
+  // Only the flat heading matters, so a bike slamming down a slope does not
+  // fling the eye at the sky.
+  const glm::vec3 flat(direction.x, 0.0f, direction.z);
+  if (glm::dot(flat, flat) > 1e-6f) shakeDir_ = glm::normalize(flat);
+  // Hold the strongest kick in flight rather than cutting a big hit short for a
+  // smaller one landing on top of it.
+  shakeDirMag_ = magnitude > shakeDirMag_ ? magnitude : shakeDirMag_;
+  shakeDirDur_ = duration;
+  shakeDirTime_ = 0.0f;
 }
 
 }  // namespace trails

@@ -33,6 +33,9 @@ class Hud {
   void triangle(float ax, float ay, float bx, float by, float cx, float cy,
                 const glm::vec4& color);
   void circle(float centerX, float centerY, float radius, const glm::vec4& color);
+  /** Draws the embedded application logo photo in screen space. */
+  void logo(float x, float y, float width, float height, float alpha = 1.0f);
+  bool hasLogo() const { return logo_ != 0; }
   /** Draws the batch and restores the pipeline for the shadow/lit passes. */
   void end();
 
@@ -44,14 +47,15 @@ class Hud {
  private:
   struct HudVertex {
     glm::vec2 position;  // clip space
-    glm::vec2 uv;        // atlas
+    glm::vec2 uv;        // atlas or logo
     glm::vec4 color;
+    float layer = 0.0f;  // 0 = font/solid atlas, 1 = RGBA logo texture
   };
 
   void pushGlyph(float x, float y, float scale, int glyph, const glm::vec4& color);
-  /** Screen-space quad with explicit atlas texture coordinates. */
+  /** Screen-space quad with explicit texture coordinates and layer selector. */
   void pushQuad(float x, float y, float width, float height, float u0, float v0,
-                float u1, float v1, const glm::vec4& color);
+                float u1, float v1, const glm::vec4& color, float layer = 0.0f);
   void pushTriangle(float ax, float ay, float bx, float by, float cx, float cy,
                     const glm::vec4& color);
 
@@ -59,6 +63,7 @@ class Hud {
   GLuint vao_ = 0;
   GLuint vbo_ = 0;
   GLuint atlas_ = 0;
+  GLuint logo_ = 0;
   std::vector<HudVertex> vertices_;
   int width_ = 1;
   int height_ = 1;
